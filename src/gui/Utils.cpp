@@ -420,7 +420,7 @@ void Utils::runCLI() {
             continue;
         }
 
-        queryBuffer += line + " ";
+        queryBuffer += line + "\n";
 
         if (line.find(';') != std::string::npos) {
             executeSQL(queryBuffer.c_str());

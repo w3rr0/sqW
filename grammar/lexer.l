@@ -27,7 +27,17 @@ int yylex();
 /* automatic line counting by Flex */
 %option yylineno
 
+/* Exclusive start condition for multi-line SQL block comments */
+%x COMMENT
+
 %% /* -=-=-=- TOKENS -=-=-=- */
+    /* === COMMENTS === */
+"--"[^\r\n]*            { /* ignore single-line SQL comment */ }
+"/*"                    { BEGIN(COMMENT); }
+<COMMENT>"*/"           { BEGIN(INITIAL); }
+<COMMENT>\n             { /* yylineno is automatically updated by Flex */ }
+<COMMENT>.              { /* ignore block comment contents */ }
+<COMMENT><<EOF>>        { BEGIN(INITIAL); return 0; }
     /* === DQL (Data Query Language) KEYWORDS (Queries) === */
 "SELECT"    { return SELECT; }
 "DISTINCT"  { return DISTINCT; }
@@ -91,6 +101,7 @@ int yylex();
 "<="        { return LE; }
 "<"         { return LT; }
 "!="        { return NEQ; }
+"<>"        { return NEQ; }
 "AND"       { return AND; }
 "OR"        { return OR; }
 
@@ -107,14 +118,14 @@ int yylex();
 
     /* === LITERALS & IDENTIFIERS === */
 
-    /** @brief Float numbers, stored as strings to preserve precision */
-[0-9]+\.[0-9]+ {
+    /** @brief Float numbers (including negative), stored as strings to preserve precision */
+-?[0-9]+\.[0-9]+ {
     yylval.str = strdup(yytext);
     return STR;
 }
 
-    /** @brief Integers, converted to int and passed through yylval.num */
-[0-9]+ {
+    /** @brief Integers (including negative), converted to int and passed through yylval.num */
+-?[0-9]+ {
     yylval.num = atoi(yytext);
     return NUMBER;
 }

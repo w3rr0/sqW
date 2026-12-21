@@ -7,6 +7,7 @@
 %code requires { // this code will be added to the parser.hpp
     #include <string>
     #include <vector>
+    #include <map>
     #include <memory>
 
     // forward declarations
@@ -64,6 +65,7 @@ int num;
     } agg;
     SelectStmt::OrderByItem* order_item;
     std::vector<SelectStmt::OrderByItem>* order_list;
+    std::map<std::string, std::string>* update_map;
 }
 
 /* Tokens without values */
@@ -94,10 +96,12 @@ int num;
 %type <str> opt_column
 %type <num> optional_limit optional_offset
 %type <stmt_list> program
+%type <update_map> assignment_list
 
 /* rules for logical operators */
 %left OR
 %left AND
+%right NOT
 
 %%  /* -=-=-=- GRAMMAR RULES -=-=-=- */
 
@@ -224,9 +228,20 @@ condition:
         $$ = new InCondition($1, *$4);
         free($1); delete $4;
     }
+    | ID NOT IN LPAREN value_list RPAREN {
+        $$ = new InCondition($1, *$5, true);
+        free($1); delete $5;
+    }
     | ID BETWEEN value AND value {
         $$ = new BetweenCondition($1, $3, $5);
         free($1); free($3); free($5);
+    }
+    | ID NOT BETWEEN value AND value {
+        $$ = new BetweenCondition($1, $4, $6, true);
+        free($1); free($4); free($6);
+    }
+    | NOT condition {
+        $$ = new NotCondition(std::unique_ptr<WhereClause>($2));
     }
     | condition AND condition {
         $$ = new LogicalCondition(std::unique_ptr<WhereClause>($1), "AND", std::unique_ptr<WhereClause>($3));
@@ -333,14 +348,29 @@ delete_stmt:
 
 /** @brief Data update (UPDATE) */
 update_stmt:
-    UPDATE ID SET ID EQ value where_clause {
-        auto* upd = new UpdateStmt($2, $4, $6);
-        if ($7) {
+    UPDATE ID SET assignment_list where_clause {
+        auto* upd = new UpdateStmt($2, *$4);
+        if ($5) {
             // if WHERE condition
-            upd->setWhere(std::unique_ptr<WhereClause>($7));
+            upd->setWhere(std::unique_ptr<WhereClause>($5));
         }
         $$ = upd;
-        free($2); free($4); free($6);
+        free($2);
+        delete $4;
+    }
+    ;
+
+/** @brief Comma-separated list of column = value assignments in UPDATE */
+assignment_list:
+    ID EQ value {
+        $$ = new std::map<std::string, std::string>();
+        (*$$)[$1] = $3;
+        free($1); free($3);
+    }
+    | assignment_list COMMA ID EQ value {
+        (*$1)[$3] = $5;
+        $$ = $1;
+        free($3); free($5);
     }
     ;
 
