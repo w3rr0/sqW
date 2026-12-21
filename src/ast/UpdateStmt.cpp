@@ -5,6 +5,7 @@
 
 extern Database db;
 extern std::vector<std::string> gui_log;
+extern std::string gui_error;
 
 // method for cleaning '' / ""
 static std::string clearQuotes(std::string s) {
@@ -19,7 +20,7 @@ Cell createCellUpdate(const std::string& val, Cell::Type type) {
     std::string clean = clearQuotes(val);
     std::string lowerVal = clean;
 
-    for (auto & c : lowerVal) {
+    for (auto& c : lowerVal) {
         c = (unsigned char)std::tolower(c);
     }
 
@@ -38,31 +39,67 @@ void UpdateStmt::execute() {
         Table& table = db.getTable(tableName);
         int updateCount = 0;
 
-        struct PreparedUpdate {
-            Column& col;
-            Cell newValue;
-        };
-
-        std::vector<PreparedUpdate> preparedUpdates;
-        preparedUpdates.reserve(columnsToUpdate.size());
-        for (auto const& [colName, newVal] : columnsToUpdate) {
-            Column& col = table.getColumn(colName);
-            preparedUpdates.push_back({col, createCellUpdate(newVal, col.getType())});
-        }
-
         if (where) {
             where->prepare(table);
         }
 
         const size_t totalRows = table.getRowCount();
-        for (size_t i = 0; i < totalRows; i++) {
-            if (table.isDeleted(i)) continue;
 
-            if (!where || where->evaluate(table, i)) {
-                for (auto& upd : preparedUpdates) {
-                    upd.col.set(i, upd.newValue);
+        if (!exprAssignments.empty()) {
+            struct PreparedExprUpdate {
+                Column* col;
+                Cell::Type targetType;
+                std::shared_ptr<Expr> expr;
+            };
+
+            std::vector<PreparedExprUpdate> prepared;
+            prepared.reserve(exprAssignments.size());
+            for (const auto& assign : exprAssignments) {
+                Column& col = table.getColumn(assign.column);
+                assign.expr->prepare(table);
+                prepared.push_back({&col, col.getType(), assign.expr});
+            }
+
+            std::vector<Cell> evaluatedValues;
+            evaluatedValues.reserve(prepared.size());
+
+            for (size_t i = 0; i < totalRows; ++i) {
+                if (table.isDeleted(i)) continue;
+                if (!where || where->evaluate(table, i)) {
+                    // Evaluate all RHS expressions against the pre-update row first (SQL semantics)
+                    evaluatedValues.clear();
+                    for (const auto& upd : prepared) {
+                        Cell raw = upd.expr->evaluateRow(table, i);
+                        evaluatedValues.push_back(coerceCellToType(raw, upd.targetType));
+                    }
+                    for (size_t k = 0; k < prepared.size(); ++k) {
+                        prepared[k].col->set(i, evaluatedValues[k]);
+                    }
+                    updateCount++;
                 }
-                updateCount++;
+            }
+        } else {
+            struct PreparedUpdate {
+                Column& col;
+                Cell newValue;
+            };
+
+            std::vector<PreparedUpdate> preparedUpdates;
+            preparedUpdates.reserve(columnsToUpdate.size());
+            for (auto const& [colName, newVal] : columnsToUpdate) {
+                Column& col = table.getColumn(colName);
+                preparedUpdates.push_back({col, createCellUpdate(newVal, col.getType())});
+            }
+
+            for (size_t i = 0; i < totalRows; i++) {
+                if (table.isDeleted(i)) continue;
+
+                if (!where || where->evaluate(table, i)) {
+                    for (auto& upd : preparedUpdates) {
+                        upd.col.set(i, upd.newValue);
+                    }
+                    updateCount++;
+                }
             }
         }
 
@@ -70,7 +107,7 @@ void UpdateStmt::execute() {
         gui_log.push_back(msg);
 
     } catch (const std::exception& e) {
-        std::string errMsg = e.what();
-        gui_log.push_back("Error: " + errMsg);
+        gui_error = e.what();
+        gui_log.push_back("Error: " + gui_error);
     }
 }

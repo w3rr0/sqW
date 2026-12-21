@@ -1,30 +1,29 @@
 /**
  * @file lexer.l
  * @brief Lexical scanner definition (FLEX) for the SQL Interpreter.
- * * The scanner identifies keywords, operators, data types, and literals,
- * passing them to the BISON parser along with their values (yylval)
+ * The scanner identifies keywords, operators, data types, comments, and literals,
+ * passing them to the BISON parser along with their values (yylval).
  */
 %{
 #include <iostream>
 #include <string.h>
 
 #include "ast/Statement.hpp"
+#include "ast/Expr.hpp"
 #include "ast/SelectStmt.hpp"
 #include "ast/WhereClause.hpp"
 #include "ast/ColumnDef.hpp"
+#include "ast/UpdateStmt.hpp"
 
 #include "parser.hpp"
 
-/** @brief Function called by Bison to fetch the next token from input*/
+/** @brief Function called by Bison to fetch the next token from input */
 int yylex();
 %}
 
 /* Flex Options */
-/* Stop after reading a single file */
 %option noyywrap
-/* Make keywords case-insensitive */
 %option caseless
-/* automatic line counting by Flex */
 %option yylineno
 
 /* Exclusive start condition for multi-line SQL block comments */
@@ -38,13 +37,17 @@ int yylex();
 <COMMENT>\n             { /* yylineno is automatically updated by Flex */ }
 <COMMENT>.              { /* ignore block comment contents */ }
 <COMMENT><<EOF>>        { BEGIN(INITIAL); return 0; }
-    /* === DQL (Data Query Language) KEYWORDS (Queries) === */
+
+    /* === DQL (Data Query Language) KEYWORDS === */
 "SELECT"    { return SELECT; }
 "DISTINCT"  { return DISTINCT; }
 "FROM"      { return FROM; }
 "WHERE"     { return WHERE; }
+"GROUP"     { return GROUP; }
+"HAVING"    { return HAVING; }
+"AS"        { return AS; }
 
-    /* === DML (Data Manipulation Language) / DDL (Data Definition Language) KEYWORDS (Data & Schema Management) === */
+    /* === DML / DDL KEYWORDS === */
 "CREATE"    { return CREATE; }
 "TABLE"     { return TABLE; }
 "INSERT"    { return INSERT; }
@@ -74,27 +77,37 @@ int yylex();
 "OFFSET"    { return OFFSET; }
 
     /* === AGGREGATE FUNCTIONS === */
-"COUNT"      { return COUNT; }
-"SUM"        { return SUM; }
-"AVG"        { return AVG; }
-"MIN"        { return MIN; }
-"MAX"        { return MAX; }
+"COUNT"     { return COUNT; }
+"SUM"       { return SUM; }
+"AVG"       { return AVG; }
+"MIN"       { return MIN; }
+"MAX"       { return MAX; }
 
-    /* === DATA TYPES ===*/
-"INT"        { return TYPE_INT; }
-"INTEGER"    { return TYPE_INT; }
-"STRING"     { return TYPE_STRING; }
-"TEXT"       { return TYPE_STRING; }
-"VARCHAR"    { return TYPE_STRING; }
-"BOOLEAN"    { return TYPE_BOOL; }
-"BOOL"       { return TYPE_BOOL; }
-"DOUBLE"     { return TYPE_DOUBLE; }
-"FLOAT"      { return TYPE_FLOAT; }
-"NULL"       { return TYPE_NULL; }
-"NUMERIC"    { return TYPE_NUMERIC; }
+    /* === SCALAR FUNCTIONS === */
+"UPPER"     { return UPPER; }
+"LOWER"     { return LOWER; }
+"LENGTH"    { return LENGTH; }
+"ABS"       { return ABS; }
+"ROUND"     { return ROUND; }
+
+    /* === DATA TYPES === */
+"INT"       { return TYPE_INT; }
+"INTEGER"   { return TYPE_INT; }
+"STRING"    { return TYPE_STRING; }
+"TEXT"      { return TYPE_STRING; }
+"VARCHAR"   { return TYPE_STRING; }
+"BOOLEAN"   { return TYPE_BOOL; }
+"BOOL"      { return TYPE_BOOL; }
+"DOUBLE"    { return TYPE_DOUBLE; }
+"FLOAT"     { return TYPE_FLOAT; }
+"NULL"      { return TYPE_NULL; }
+"NUMERIC"   { return TYPE_NUMERIC; }
 
     /* === MATHEMATICAL OPERATORS & COMPARISONS === */
+"+"         { return PLUS; }
+"-"         { return MINUS; }
 "*"         { return STAR; }
+"/"         { return SLASH; }
 "="         { return EQ; }
 ">"         { return GT; }
 ">="        { return GE; }
@@ -111,36 +124,28 @@ int yylex();
 ","         { return COMMA; }
 ";"         { return SEMICOLON; }
 
-    /* === ADDITIONAL FUNCTIONS === */
+    /* === ADDITIONAL KEYWORDS === */
 "SHOW"      { return SHOW; }
 "TABLES"    { return TABLE; }
 
-
     /* === LITERALS & IDENTIFIERS === */
-
-    /** @brief Float numbers (including negative), stored as strings to preserve precision */
--?[0-9]+\.[0-9]+ {
+[0-9]+\.[0-9]+ {
     yylval.str = strdup(yytext);
-    return STR;
+    return FLOAT_NUM;
 }
 
-    /** @brief Integers (including negative), converted to int and passed through yylval.num */
--?[0-9]+ {
+[0-9]+ {
     yylval.num = atoi(yytext);
     return NUMBER;
 }
 
-    /** * @brief Identifiers (Table and Column names).
-     * Converted to lowercase for database consistency
-     */
 [a-zA-Z_][a-zA-Z0-9_]* {
     std::string s(yytext);
-    for(auto & c : s) c = (unsigned char)std::tolower(c);
+    for (auto& c : s) c = (unsigned char)std::tolower(c);
     yylval.str = strdup(s.c_str());
     return ID;
 }
 
-    /** * @brief String literals in single '' or double "" quotes */
 (\'[^\']*\'|\"[^\"]*\") {
     yylval.str = strdup(yytext);
     return STR;

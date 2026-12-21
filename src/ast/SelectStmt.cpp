@@ -1,19 +1,40 @@
 #include "ast/SelectStmt.hpp"
+#include <algorithm>
 #include <iostream>
 #include <set>
 #include <sstream>
+#include <unordered_map>
 #include "storage/Database.hpp"
 
 extern Database db;
 extern std::vector<std::string> gui_log;
 
-// Deklaracje dla interfejsu graficznego
+// GUI output buffers
 extern std::vector<std::vector<std::string>> gui_results;
 extern std::vector<std::string> gui_headers;
 extern std::string gui_error;
 
-// helper method
-static size_t getColIdx(const Table& table, const std::string& colName) {
+namespace {
+
+struct CellVectorHash {
+    std::size_t operator()(const std::vector<Cell>& vec) const noexcept {
+        std::size_t seed = vec.size();
+        std::hash<Cell> hasher;
+        for (const auto& c : vec) {
+            std::size_t h = hasher(c);
+            seed ^= h + 0x9e3779b9 + (seed << 6) + (seed >> 2);
+        }
+        return seed;
+    }
+};
+
+struct ExpandedSelectItem {
+    std::shared_ptr<Expr> expr;
+    std::string header;
+    std::string alias;
+};
+
+size_t getColIdx(const Table& table, const std::string& colName) {
     const auto& cols = table.getColumns();
     for (size_t i = 0; i < cols.size(); ++i) {
         if (cols[i].getName() == colName) return i;
@@ -21,293 +42,404 @@ static size_t getColIdx(const Table& table, const std::string& colName) {
     throw std::invalid_argument("Column not found: " + colName);
 }
 
-void SelectStmt::execute() {
-    try {
-        Table& table = db.getTable(tableName);
-        const auto& allTableCols = table.getColumns();
-        const size_t totalRows = table.getRowCount();
+std::string cellToString(const Cell& cell) {
+    switch (cell.getType()) {
+        case Cell::NULL_TYPE:
+            return "NULL";
+        case Cell::INT:
+            return std::to_string(cell.as<int>());
+        case Cell::TEXT:
+            return cell.as<std::string>();
+        case Cell::BOOL:
+            return cell.as<bool>() ? "TRUE" : "FALSE";
+        case Cell::DOUBLE: {
+            std::stringstream ss;
+            ss << cell.as<double>();
+            return ss.str();
+        }
+        default:
+            return "";
+    }
+}
 
-        // mapping columns
-        std::vector<size_t> projectionIdx;
-        if (columns.size() == 1 && columns[0] == "*") {
-            projectionIdx.reserve(allTableCols.size());
-            for (size_t i = 0; i < allTableCols.size(); ++i) {
-                projectionIdx.push_back(i);
-            }
-        } else {
-            projectionIdx.reserve(columns.size());
-            for (const auto& name : columns) {
-                projectionIdx.push_back(getColIdx(table, name));
+AggregateExpr::AggType convertLegacyAgg(SelectStmt::Aggregate agg) {
+    switch (agg) {
+        case SelectStmt::Aggregate::COUNT: return AggregateExpr::AggType::COUNT;
+        case SelectStmt::Aggregate::SUM:   return AggregateExpr::AggType::SUM;
+        case SelectStmt::Aggregate::AVG:   return AggregateExpr::AggType::AVG;
+        case SelectStmt::Aggregate::MIN:   return AggregateExpr::AggType::MIN;
+        case SelectStmt::Aggregate::MAX:   return AggregateExpr::AggType::MAX;
+        default:                           return AggregateExpr::AggType::COUNT;
+    }
+}
+
+std::string legacyAggLabel(SelectStmt::Aggregate agg) {
+    switch (agg) {
+        case SelectStmt::Aggregate::COUNT: return "COUNT";
+        case SelectStmt::Aggregate::SUM:   return "SUM";
+        case SelectStmt::Aggregate::AVG:   return "AVG";
+        case SelectStmt::Aggregate::MIN:   return "MIN";
+        case SelectStmt::Aggregate::MAX:   return "MAX";
+        default:                           return "";
+    }
+}
+
+} // namespace
+
+SelectStmt::QueryResult SelectStmt::evaluateResult() const {
+    const Table& table = db.getTable(tableName);
+    const auto& allTableCols = table.getColumns();
+    const size_t totalRows = table.getRowCount();
+
+    // 1. Expand projection items
+    std::vector<ExpandedSelectItem> expanded;
+    if (!selectItems.empty()) {
+        for (const auto& item : selectItems) {
+            if (item.isStar) {
+                for (const auto& col : allTableCols) {
+                    auto colExpr = std::make_shared<ColumnExpr>(col.getName());
+                    expanded.push_back({colExpr, col.getName(), ""});
+                }
+            } else if (item.expr) {
+                std::string hdr = item.alias.empty() ? item.expr->defaultName() : item.alias;
+                expanded.push_back({item.expr, hdr, item.alias});
             }
         }
+    } else if (aggType != Aggregate::NONE) {
+        bool isStar = (aggColumn == "*");
+        std::shared_ptr<Expr> inner = isStar ? nullptr : std::make_shared<ColumnExpr>(aggColumn);
+        auto aggExpr = std::make_shared<AggregateExpr>(convertLegacyAgg(aggType), inner, isStar);
+        expanded.push_back({aggExpr, aggExpr->defaultName(), ""});
+    } else if (columns.size() == 1 && columns[0] == "*") {
+        expanded.reserve(allTableCols.size());
+        for (const auto& col : allTableCols) {
+            auto colExpr = std::make_shared<ColumnExpr>(col.getName());
+            expanded.push_back({colExpr, col.getName(), ""});
+        }
+    } else {
+        expanded.reserve(columns.size());
+        for (const auto& name : columns) {
+            auto colExpr = std::make_shared<ColumnExpr>(name);
+            expanded.push_back({colExpr, name, ""});
+        }
+    }
 
-        // FILTERS: store row indices instead of allocating full rows
-        std::vector<size_t> matchedIndices;
-        if (where) {
-            where->prepare(table);
-            matchedIndices.reserve(std::min(totalRows, size_t(1024)));
-            for (size_t i = 0; i < totalRows; ++i) {
-                if (table.isDeleted(i)) continue;
-                if (where->evaluate(table, i)) {
+    // Prepare all projection expressions once
+    for (const auto& item : expanded) {
+        item.expr->prepare(table);
+    }
+
+    bool anyAggregateInSelect = false;
+    for (const auto& item : expanded) {
+        if (item.expr->containsAggregate()) {
+            anyAggregateInSelect = true;
+            break;
+        }
+    }
+    const bool isGroupedQuery = !groupByColumns.empty() || having != nullptr || anyAggregateInSelect;
+
+    // 2. WHERE filtering (index-based, zero full-row allocations)
+    std::vector<size_t> matchedIndices;
+    if (where) {
+        where->prepare(table);
+        matchedIndices.reserve(std::min(totalRows, size_t(1024)));
+        for (size_t i = 0; i < totalRows; ++i) {
+            if (table.isDeleted(i)) continue;
+            if (where->evaluate(table, i)) {
+                matchedIndices.push_back(i);
+            }
+        }
+    } else {
+        // Early-exit optimization when no ORDER BY / DISTINCT / GROUP BY / AGGREGATE
+        if (orderByList.empty() && !isDistinct && !isGroupedQuery && limit >= 0) {
+            size_t needed = static_cast<size_t>(std::max(0, offset) + limit);
+            matchedIndices.reserve(needed);
+            for (size_t i = 0; i < totalRows && matchedIndices.size() < needed; ++i) {
+                if (!table.isDeleted(i)) {
                     matchedIndices.push_back(i);
                 }
             }
         } else {
-            // Optimization for queries with LIMIT, no WHERE, no ORDER BY, no DISTINCT, no AGGREGATE
-            if (orderByList.empty() && !isDistinct && aggType == Aggregate::NONE && limit >= 0) {
-                size_t needed = static_cast<size_t>(std::max(0, offset) + limit);
-                matchedIndices.reserve(needed);
-                for (size_t i = 0; i < totalRows && matchedIndices.size() < needed; ++i) {
-                    if (!table.isDeleted(i)) {
-                        matchedIndices.push_back(i);
-                    }
-                }
-            } else {
-                matchedIndices.reserve(totalRows);
-                for (size_t i = 0; i < totalRows; ++i) {
-                    if (!table.isDeleted(i)) {
-                        matchedIndices.push_back(i);
-                    }
+            matchedIndices.reserve(totalRows);
+            for (size_t i = 0; i < totalRows; ++i) {
+                if (!table.isDeleted(i)) {
+                    matchedIndices.push_back(i);
                 }
             }
         }
+    }
 
-        // AGGREGATION: computed directly without full row vectors or sorting
-        if (aggType != Aggregate::NONE) {
-            gui_headers.clear();
-            gui_results.clear();
-            gui_headers.push_back("RESULT");
-            std::vector<std::string> gui_row;
-            std::stringstream res_ss;
+    QueryResult result;
+    result.headers.reserve(expanded.size());
+    result.columnTypes.reserve(expanded.size());
+    for (const auto& item : expanded) {
+        result.headers.push_back(item.header);
+        result.columnTypes.push_back(item.expr->inferType(table));
+    }
 
-            // COUNT(*)
-            if (aggType == Aggregate::COUNT && aggColumn == "*") {
-                std::cout << "COUNT(*): " << matchedIndices.size() << std::endl;
-                res_ss << "COUNT(*): " << matchedIndices.size();
-                gui_row.push_back(res_ss.str());
-                gui_results.push_back(std::move(gui_row));
-                return;
+    // Helper: resolve ORDER BY item to an Expr (checks alias / header first, then column)
+    auto resolveOrderExpr = [&](const OrderByItem& ob) -> std::shared_ptr<Expr> {
+        if (ob.expr) {
+            ob.expr->prepare(table);
+            return ob.expr;
+        }
+        // Check aliases and explicit headers first
+        for (const auto& item : expanded) {
+            if (!item.alias.empty() && item.alias == ob.column) {
+                return item.expr;
+            }
+        }
+        for (const auto& item : expanded) {
+            if (item.header == ob.column) {
+                return item.expr;
+            }
+        }
+        auto colExpr = std::make_shared<ColumnExpr>(ob.column);
+        colExpr->prepare(table);
+        return colExpr;
+    };
+
+    if (isGroupedQuery) {
+        // 3A. GROUP BY & HAVING execution
+        std::vector<std::vector<size_t>> groups;
+        if (groupByColumns.empty()) {
+            // Whole-table aggregation always yields 1 group (even if matchedIndices is empty)
+            groups.push_back(std::move(matchedIndices));
+        } else {
+            std::vector<size_t> groupColIndices;
+            groupColIndices.reserve(groupByColumns.size());
+            for (const auto& gCol : groupByColumns) {
+                groupColIndices.push_back(getColIdx(table, gCol));
             }
 
-            size_t colIdx = getColIdx(table, aggColumn);
-            const Column& targetCol = allTableCols[colIdx];
-
-            if (aggType == Aggregate::COUNT) {
-                size_t nonNullCount = 0;
-                for (size_t idx : matchedIndices) {
-                    if (!targetCol.isNull(idx)) nonNullCount++;
+            std::unordered_map<std::vector<Cell>, size_t, CellVectorHash> groupMap;
+            for (size_t rowIdx : matchedIndices) {
+                std::vector<Cell> key;
+                key.reserve(groupColIndices.size());
+                for (size_t cIdx : groupColIndices) {
+                    key.push_back(allTableCols[cIdx].get(rowIdx));
                 }
-                std::cout << "COUNT(" << aggColumn << "): " << nonNullCount << std::endl;
-                res_ss << "COUNT(" << aggColumn << "): " << nonNullCount;
+                auto [it, inserted] = groupMap.emplace(std::move(key), groups.size());
+                if (inserted) {
+                    groups.emplace_back();
+                }
+                groups[it->second].push_back(rowIdx);
             }
-            else if (aggType == Aggregate::AVG) {
-                double sum = 0;
-                size_t nonNullCount = 0;
-                for (size_t idx : matchedIndices) {
-                    if (targetCol.isNull(idx)) continue;
-                    Cell c = targetCol.get(idx);
-                    if (c.getType() == Cell::INT) {
-                        sum += c.as<int>();
-                        nonNullCount++;
-                    } else if (c.getType() == Cell::DOUBLE) {
-                        sum += c.as<double>();
-                        nonNullCount++;
-                    }
-                }
-                if (nonNullCount == 0) {
-                    std::cout << "AVG(" << aggColumn << "): NULL" << std::endl;
-                    res_ss << "AVG(" << aggColumn << "): NULL";
-                } else {
-                    double avg = sum / static_cast<double>(nonNullCount);
-                    std::cout << "AVG(" << aggColumn << "): " << avg << std::endl;
-                    res_ss << "AVG(" << aggColumn << "): " << avg;
-                }
-            }
-            else if (aggType == Aggregate::SUM) {
-                double sum = 0;
-                bool hasNonNull = false;
-                for (size_t idx : matchedIndices) {
-                    if (targetCol.isNull(idx)) continue;
-                    Cell c = targetCol.get(idx);
-                    if (c.getType() == Cell::INT) {
-                        sum += c.as<int>();
-                        hasNonNull = true;
-                    } else if (c.getType() == Cell::DOUBLE) {
-                        sum += c.as<double>();
-                        hasNonNull = true;
-                    }
-                }
-                if (!hasNonNull) {
-                    std::cout << "SUM(" << aggColumn << "): NULL" << std::endl;
-                    res_ss << "SUM(" << aggColumn << "): NULL";
-                } else {
-                    std::cout << "SUM(" << aggColumn << "): " << sum << std::endl;
-                    res_ss << "SUM(" << aggColumn << "): " << sum;
-                }
-            }
-            else if (aggType == Aggregate::MIN || aggType == Aggregate::MAX) {
-                Cell result;
-                bool foundFirst = false;
-
-                for (size_t idx : matchedIndices) {
-                    if (targetCol.isNull(idx)) continue;
-                    Cell current = targetCol.get(idx);
-
-                    if (!foundFirst) {
-                        result = std::move(current);
-                        foundFirst = true;
-                    } else {
-                        if (aggType == Aggregate::MIN) {
-                            if (current < result) result = std::move(current);
-                        } else {
-                            if (current > result) result = std::move(current);
-                        }
-                    }
-                }
-
-                std::string label = (aggType == Aggregate::MIN) ? "MIN" : "MAX";
-                if (!foundFirst) {
-                    std::cout << label << "(" << aggColumn << "): NULL" << std::endl;
-                    res_ss << label << "(" << aggColumn << "): NULL";
-                } else {
-                    std::cout << label << "(" << aggColumn << "): " << result << std::endl;
-                    res_ss << label << "(" << aggColumn << "): " << result;
-                }
-            }
-
-            gui_row.push_back(res_ss.str());
-            gui_results.push_back(std::move(gui_row));
-            return;
         }
 
-        // ORDER BY: operates on row indices
-        if (!orderByList.empty()) {
-            struct ResolvedOrder {
-                size_t colIdx;
-                bool isAsc;
-            };
-            std::vector<ResolvedOrder> resolved;
-            resolved.reserve(orderByList.size());
-            for (const auto& item : orderByList) {
-                resolved.push_back({getColIdx(table, item.column), item.isAscending});
+        // Apply HAVING filter
+        std::vector<std::vector<size_t>> filteredGroups;
+        if (having) {
+            having->prepare(table);
+            filteredGroups.reserve(groups.size());
+            for (auto& g : groups) {
+                if (having->evaluateGroup(table, g)) {
+                    filteredGroups.push_back(std::move(g));
+                }
+            }
+        } else {
+            filteredGroups = std::move(groups);
+        }
+
+        // ORDER BY on groups
+        std::vector<size_t> groupOrder(filteredGroups.size());
+        for (size_t i = 0; i < filteredGroups.size(); ++i) groupOrder[i] = i;
+
+        if (!orderByList.empty() && filteredGroups.size() > 1) {
+            std::vector<std::shared_ptr<Expr>> orderExprs;
+            orderExprs.reserve(orderByList.size());
+            for (const auto& ob : orderByList) {
+                orderExprs.push_back(resolveOrderExpr(ob));
             }
 
-            auto comparator = [&](size_t a, size_t b) {
-                for (const auto& r : resolved) {
-                    Cell ca = allTableCols[r.colIdx].get(a);
-                    Cell cb = allTableCols[r.colIdx].get(b);
+            std::vector<std::vector<Cell>> sortKeys(filteredGroups.size());
+            for (size_t gIdx = 0; gIdx < filteredGroups.size(); ++gIdx) {
+                sortKeys[gIdx].reserve(orderExprs.size());
+                for (const auto& oe : orderExprs) {
+                    sortKeys[gIdx].push_back(oe->evaluateGroup(table, filteredGroups[gIdx]));
+                }
+            }
+
+            std::sort(groupOrder.begin(), groupOrder.end(), [&](size_t a, size_t b) {
+                for (size_t k = 0; k < orderByList.size(); ++k) {
+                    const Cell& ca = sortKeys[a][k];
+                    const Cell& cb = sortKeys[b][k];
                     if (ca == cb) continue;
-                    if (r.isAsc) return ca < cb;
-                    return ca > cb;
+                    return orderByList[k].isAscending ? (ca < cb) : (ca > cb);
+                }
+                return false;
+            });
+        }
+
+        // Materialize projected rows for each group
+        std::vector<std::vector<Cell>> finalRows;
+        finalRows.reserve(groupOrder.size());
+        std::set<std::vector<Cell>> uniqueSet;
+
+        for (size_t gIdx : groupOrder) {
+            std::vector<Cell> projectedRow;
+            projectedRow.reserve(expanded.size());
+            for (const auto& item : expanded) {
+                projectedRow.push_back(item.expr->evaluateGroup(table, filteredGroups[gIdx]));
+            }
+            if (!isDistinct || uniqueSet.insert(projectedRow).second) {
+                finalRows.push_back(std::move(projectedRow));
+            }
+        }
+
+        // OFFSET / LIMIT
+        if (offset > 0) {
+            if (offset >= static_cast<int>(finalRows.size())) {
+                finalRows.clear();
+            } else {
+                finalRows.erase(finalRows.begin(), finalRows.begin() + offset);
+            }
+        }
+        if (limit >= 0 && limit < static_cast<int>(finalRows.size())) {
+            finalRows.resize(limit);
+        }
+
+        result.rows = std::move(finalRows);
+    } else {
+        // 3B. Standard row-level SELECT (with expressions, aliases, ORDER BY, DISTINCT, LIMIT/OFFSET)
+        if (!orderByList.empty() && matchedIndices.size() > 1) {
+            std::vector<std::shared_ptr<Expr>> orderExprs;
+            orderExprs.reserve(orderByList.size());
+            for (const auto& ob : orderByList) {
+                orderExprs.push_back(resolveOrderExpr(ob));
+            }
+
+            // Precompute sort keys once per matched row to avoid O(N log N) expression re-evaluation
+            std::vector<size_t> orderPos(matchedIndices.size());
+            std::vector<std::vector<Cell>> sortKeys(matchedIndices.size());
+            for (size_t i = 0; i < matchedIndices.size(); ++i) {
+                orderPos[i] = i;
+                sortKeys[i].reserve(orderExprs.size());
+                for (const auto& oe : orderExprs) {
+                    sortKeys[i].push_back(oe->evaluateRow(table, matchedIndices[i]));
+                }
+            }
+
+            auto cmp = [&](size_t a, size_t b) {
+                for (size_t k = 0; k < orderByList.size(); ++k) {
+                    const Cell& ca = sortKeys[a][k];
+                    const Cell& cb = sortKeys[b][k];
+                    if (ca == cb) continue;
+                    return orderByList[k].isAscending ? (ca < cb) : (ca > cb);
                 }
                 return false;
             };
 
-            if (!isDistinct && limit >= 0 && (size_t)(std::max(0, offset) + limit) < matchedIndices.size()) {
+            if (!isDistinct && limit >= 0 && static_cast<size_t>(std::max(0, offset) + limit) < orderPos.size()) {
                 size_t targetCount = static_cast<size_t>(std::max(0, offset) + limit);
-                std::partial_sort(matchedIndices.begin(), matchedIndices.begin() + targetCount, matchedIndices.end(), comparator);
+                std::partial_sort(orderPos.begin(), orderPos.begin() + targetCount, orderPos.end(), cmp);
             } else {
-                std::sort(matchedIndices.begin(), matchedIndices.end(), comparator);
+                std::sort(orderPos.begin(), orderPos.end(), cmp);
             }
+
+            std::vector<size_t> sortedIndices;
+            sortedIndices.reserve(matchedIndices.size());
+            for (size_t pos : orderPos) {
+                sortedIndices.push_back(matchedIndices[pos]);
+            }
+            matchedIndices = std::move(sortedIndices);
         }
 
-        // DISTINCT and Pagination
         std::vector<std::vector<Cell>> finalRows;
-
         if (isDistinct) {
             std::set<std::vector<Cell>> uniqueSet;
             for (size_t rowIdx : matchedIndices) {
                 std::vector<Cell> projectedRow;
-                projectedRow.reserve(projectionIdx.size());
-                for (size_t idx : projectionIdx) {
-                    projectedRow.push_back(allTableCols[idx].get(rowIdx));
+                projectedRow.reserve(expanded.size());
+                for (const auto& item : expanded) {
+                    projectedRow.push_back(item.expr->evaluateRow(table, rowIdx));
                 }
-
                 if (uniqueSet.insert(projectedRow).second) {
                     finalRows.push_back(std::move(projectedRow));
                 }
             }
-
-            // OFFSET
             if (offset > 0) {
-                if (offset >= (int)finalRows.size()) {
+                if (offset >= static_cast<int>(finalRows.size())) {
                     finalRows.clear();
                 } else {
                     finalRows.erase(finalRows.begin(), finalRows.begin() + offset);
                 }
             }
-
-            // LIMIT
-            if (limit >= 0 && limit < (int)finalRows.size()) {
+            if (limit >= 0 && limit < static_cast<int>(finalRows.size())) {
                 finalRows.resize(limit);
             }
         } else {
-            // No DISTINCT: apply OFFSET and LIMIT directly on indices before row materialization
             if (offset > 0) {
-                if (offset >= (int)matchedIndices.size()) {
+                if (offset >= static_cast<int>(matchedIndices.size())) {
                     matchedIndices.clear();
                 } else {
                     matchedIndices.erase(matchedIndices.begin(), matchedIndices.begin() + offset);
                 }
             }
-
-            if (limit >= 0 && limit < (int)matchedIndices.size()) {
+            if (limit >= 0 && limit < static_cast<int>(matchedIndices.size())) {
                 matchedIndices.resize(limit);
             }
-
             finalRows.reserve(matchedIndices.size());
             for (size_t rowIdx : matchedIndices) {
                 std::vector<Cell> projectedRow;
-                projectedRow.reserve(projectionIdx.size());
-                for (size_t idx : projectionIdx) {
-                    projectedRow.push_back(allTableCols[idx].get(rowIdx));
+                projectedRow.reserve(expanded.size());
+                for (const auto& item : expanded) {
+                    projectedRow.push_back(item.expr->evaluateRow(table, rowIdx));
                 }
                 finalRows.push_back(std::move(projectedRow));
             }
         }
+        result.rows = std::move(finalRows);
+    }
 
-        // data for GUI
-        gui_headers.clear();
-        gui_results.clear();
-        gui_headers.reserve(projectionIdx.size());
-        for (size_t idx : projectionIdx) {
-            gui_headers.push_back(allTableCols[idx].getName());
+    // Refine column types from materialized cells (handles INT->DOUBLE promotion & NULL_TYPE fallback)
+    for (const auto& row : result.rows) {
+        for (size_t c = 0; c < row.size() && c < result.columnTypes.size(); ++c) {
+            Cell::Type cellType = row[c].getType();
+            if (cellType == Cell::NULL_TYPE) continue;
+            if (result.columnTypes[c] == Cell::NULL_TYPE) {
+                result.columnTypes[c] = cellType;
+            } else if ((result.columnTypes[c] == Cell::INT && cellType == Cell::DOUBLE) ||
+                       (result.columnTypes[c] == Cell::DOUBLE && cellType == Cell::INT)) {
+                result.columnTypes[c] = Cell::DOUBLE;
+            }
+        }
+    }
+
+    return result;
+}
+
+void SelectStmt::execute() {
+    try {
+        QueryResult res = evaluateResult();
+
+        // Preserve legacy C++ setAggregate() output format for existing unit tests
+        if (aggType != Aggregate::NONE && selectItems.empty() && groupByColumns.empty() && !having) {
+            gui_headers.clear();
+            gui_results.clear();
+            gui_headers.push_back("RESULT");
+            std::string valStr = (!res.rows.empty() && !res.rows[0].empty())
+                                     ? cellToString(res.rows[0][0])
+                                     : "NULL";
+            std::string formatted = legacyAggLabel(aggType) + "(" + aggColumn + "): " + valStr;
+            std::cout << formatted << std::endl;
+            gui_results.push_back({formatted});
+            return;
         }
 
-        gui_results.reserve(finalRows.size());
-        for (const auto& row : finalRows) {
+        gui_headers = std::move(res.headers);
+        gui_results.clear();
+        gui_results.reserve(res.rows.size());
+        for (const auto& row : res.rows) {
             std::vector<std::string> gui_row;
             gui_row.reserve(row.size());
             for (const auto& cell : row) {
-                switch (cell.getType()) {
-                    case Cell::NULL_TYPE:
-                        gui_row.push_back("NULL");
-                        break;
-                    case Cell::INT:
-                        gui_row.push_back(std::to_string(cell.as<int>()));
-                        break;
-                    case Cell::TEXT:
-                        gui_row.push_back(cell.as<std::string>());
-                        break;
-                    case Cell::BOOL:
-                        gui_row.push_back(cell.as<bool>() ? "TRUE" : "FALSE");
-                        break;
-                    case Cell::DOUBLE: {
-                        std::stringstream ss;
-                        ss << cell.as<double>();
-                        gui_row.push_back(ss.str());
-                        break;
-                    }
-                    default:
-                        gui_row.push_back("");
-                        break;
-                }
+                gui_row.push_back(cellToString(cell));
             }
             gui_results.push_back(std::move(gui_row));
         }
 
-        // DISPLAY
-        std::string msg = "SELECT: Found " + std::to_string(finalRows.size()) + " rows";
+        std::string msg = "SELECT: Found " + std::to_string(gui_results.size()) + " rows";
         gui_log.push_back(msg);
 
     } catch (const std::exception& e) {

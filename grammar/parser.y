@@ -1,17 +1,17 @@
 /**
  * @file parser.y
  * @brief Syntax grammar definition (BISON) for the SQL Interpreter.
- * * This parser constructs the AST by instantiating Statement classes
- * (SelectStmt, InsertStmt, etc.) based on recognized grammar rules
+ * Constructs AST nodes (SelectStmt, Expr, WhereClause, UpdateStmt, CreateStmt, etc.)
+ * including GROUP BY, HAVING, AS aliases, arithmetic/scalar expressions, CTAS, and subqueries.
  */
-%code requires { // this code will be added to the parser.hpp
+%code requires {
     #include <string>
     #include <vector>
     #include <map>
     #include <memory>
 
-    // forward declarations
     #include "ast/Statement.hpp"
+    #include "ast/Expr.hpp"
     #include "ast/WhereClause.hpp"
     #include "ast/ColumnDef.hpp"
     #include "ast/SelectStmt.hpp"
@@ -27,95 +27,103 @@
 #include <iostream>
 #include <cstdio>
 #include <vector>
+#include <string>
 
 #include "ast/Statement.hpp"
 
 int yylex();
 void yyerror(const char *s);
 
-/** @brief Pointer to the resulting Statement object after parsing */
+static std::string stripQuotesParser(const char* raw) {
+    std::string s(raw ? raw : "");
+    if (s.size() >= 2 && ((s.front() == '\'' && s.back() == '\'') ||
+                          (s.front() == '\"' && s.back() == '\"'))) {
+        return s.substr(1, s.size() - 2);
+    }
+    return s;
+}
+
+/** @brief Parsed AST statements for the current input buffer */
 std::vector<Statement*> root_statements;
 
-/** @brief Log vector used to display execution status and errors */
 extern std::vector<std::string> gui_log;
-
-/** @brief Text string of the currently matched token passed from Flex */
+extern std::string gui_error;
 extern char* yytext;
-
-/** @brief Line counter managed automatically by Flex*/
 extern int yylineno;
 %}
 
-/** @brief Union defining types for tokens and rules */
 %union {
-int num;
+    int num;
     char* str;
     bool boolean;
     Statement* stmt;
+    SelectStmt* select_stmt;
+    Expr* expr;
     WhereClause* where;
     ColumnDef* col_def;
     std::vector<ColumnDef>* col_defs;
     std::vector<std::string>* strings;
     std::vector<std::vector<std::string>>* multi_strings;
-    // for instruction list
-    std::vector<Statement*>* stmt_list;
-    struct {
-            SelectStmt::Aggregate type;
-            char* col;
-    } agg;
+    std::vector<std::shared_ptr<Expr>>* expr_list;
+    SelectStmt::SelectItem* select_item;
+    std::vector<SelectStmt::SelectItem>* select_list;
     SelectStmt::OrderByItem* order_item;
     std::vector<SelectStmt::OrderByItem>* order_list;
-    std::map<std::string, std::string>* update_map;
+    std::vector<UpdateStmt::ExprAssignment>* expr_assign_list;
 }
 
-/* Tokens without values */
-%token SELECT FROM WHERE CREATE TABLE INSERT INTO VALUES UPDATE DELETE SET DROP COLUMN ALTER ADD SHOW TABLES
+/* Keywords & operators */
+%token SELECT FROM WHERE GROUP HAVING AS CREATE TABLE INSERT INTO VALUES UPDATE DELETE SET DROP COLUMN ALTER ADD SHOW TABLES
 %token TYPE_INT TYPE_STRING TYPE_BOOL TYPE_DOUBLE TYPE_FLOAT TYPE_NULL TYPE_NUMERIC
 %token IN LIKE BETWEEN AND OR IS NOT
 %token DISTINCT COUNT SUM AVG MIN MAX
+%token UPPER LOWER LENGTH ABS ROUND
 %token ORDER BY ASC DESC LIMIT OFFSET
 %token LPAREN RPAREN COMMA SEMICOLON
-%token STAR EQ GT GE LE LT NEQ
+%token PLUS MINUS STAR SLASH EQ GT GE LE LT NEQ
 
 /* Tokens with values */
 %token <num> NUMBER
-%token <str> ID STR
+%token <str> ID STR FLOAT_NUM
 
-/* Type definitions for grammar rules */
-%type <stmt> instruction select_stmt create_stmt insert_stmt update_stmt delete_stmt drop_table_stmt alter_table_stmt
-%type <where> where_clause condition
-%type <strings> id_list value_list columns
+/* Nonterminal types */
+%type <stmt> instruction create_stmt insert_stmt update_stmt delete_stmt drop_table_stmt alter_table_stmt
+%type <select_stmt> select_stmt
+%type <where> where_clause opt_having condition
+%type <expr> expr aggregate_expr scalar_func_expr
+%type <expr_list> expr_list
+%type <select_item> select_item
+%type <select_list> select_list
+%type <strings> id_list value_list opt_group_by
 %type <col_defs> column_defs
 %type <col_def> column_def
-%type <str> data_type value
+%type <str> data_type value opt_alias opt_column
 %type <order_item> order_by_item
 %type <order_list> order_by_list opt_order_by
 %type <boolean> opt_distinct opt_asc_desc
-%type <agg> aggregate_func
 %type <multi_strings> values_lists
-%type <str> opt_column
 %type <num> optional_limit optional_offset
-%type <stmt_list> program
-%type <update_map> assignment_list
+%type <expr_assign_list> assignment_list
 
-/* rules for logical operators */
+/* Operator precedence (lowest to highest) */
 %left OR
 %left AND
 %right NOT
+%left PLUS MINUS
+%left STAR SLASH
+%right UMINUS
 
 %%  /* -=-=-=- GRAMMAR RULES -=-=-=- */
 
-/** @brief Main entry point for the grammar */
 program:
     /* empty */
     | program instruction SEMICOLON {
-            if ($2) {
-                root_statements.push_back($2);
-            }
+        if ($2) {
+            root_statements.push_back($2);
+        }
     }
-;
+    ;
 
-/** @brief Route to classic SQL command types*/
 instruction:
     select_stmt         { $$ = $1; }
     | create_stmt       { $$ = $1; }
@@ -127,118 +135,228 @@ instruction:
     | SHOW TABLES       { $$ = nullptr; }
     ;
 
-/** @brief Rule for SELECT statements with support for filters, sorting, and aggregation */
+/** @brief SELECT statement supporting expressions, aliases, GROUP BY, HAVING, ORDER BY, LIMIT, OFFSET */
 select_stmt:
-    SELECT opt_distinct columns FROM ID where_clause opt_order_by optional_limit optional_offset {
-        // idxs: $1:SELECT, $2:opt_distinct, $3:columns, $4:FROM, $5:ID, $6:where_clause, $7:opt_order_by, $8:optional_limit, $9:optional_offset
-        auto* sel = new SelectStmt($5, *$3, $2);
+    SELECT opt_distinct select_list FROM ID where_clause opt_group_by opt_having opt_order_by optional_limit optional_offset {
+        auto* sel = SelectStmt::fromItems($5, *$3, $2);
 
         if ($6) sel->setWhere(std::unique_ptr<WhereClause>($6));
         if ($7) {
-            sel->setOrderList(*$7);
+            sel->setGroupBy(*$7);
             delete $7;
         }
-        sel->limit = $8;
-        sel->offset = $9;
+        if ($8) sel->setHaving(std::unique_ptr<WhereClause>($8));
+        if ($9) {
+            sel->setOrderList(*$9);
+            delete $9;
+        }
+        sel->limit = $10;
+        sel->offset = $11;
 
         $$ = sel;
-        free($5); delete $3;
-    }
-    | SELECT aggregate_func FROM ID where_clause opt_order_by optional_limit optional_offset {
-        // $1:SELECT, $2:aggregate_func, $3:FROM, $4:ID, $5:where_clause,
-        // $6:opt_order_by, $7:optional_limit, $8:optional_offset
-
-        auto* stmt = new SelectStmt($4, {});
-
-        // setting aggregation
-        stmt->setAggregate($2.type, $2.col);
-
-        // WHERE
-        if ($5) stmt->setWhere(std::unique_ptr<WhereClause>($5));
-
-        // ORDER BY
-        if ($6) {
-            stmt->setOrderList(*$6);
-            delete $6;
-        }
-
-        stmt->limit = $7;
-        stmt->offset = $8;
-
-        $$ = stmt;
-        free($4);
-        if ($2.col) free($2.col);
+        free($5);
+        delete $3;
     }
     ;
-/** @brief Optional function for only unique values (DISTINCT) */
+
+select_list:
+    select_item {
+        $$ = new std::vector<SelectStmt::SelectItem>();
+        $$->push_back(std::move(*$1));
+        delete $1;
+    }
+    | select_list COMMA select_item {
+        $1->push_back(std::move(*$3));
+        delete $3;
+        $$ = $1;
+    }
+    ;
+
+select_item:
+    STAR {
+        $$ = new SelectStmt::SelectItem{nullptr, "", true};
+    }
+    | expr opt_alias {
+        std::string aliasStr = $2 ? std::string($2) : "";
+        if ($2) free($2);
+        $$ = new SelectStmt::SelectItem{std::shared_ptr<Expr>($1), std::move(aliasStr), false};
+    }
+    ;
+
+opt_alias:
+    /* empty */ { $$ = nullptr; }
+    | AS ID     { $$ = $2; }
+    ;
+
 opt_distinct:
     /* blank */ { $$ = false; }
     | DISTINCT  { $$ = true; }
     ;
 
-/** @brief WHERE clause with support for logical and comparison conditions */
 where_clause:
-    /* blank */ { $$ = nullptr; }
+    /* blank */       { $$ = nullptr; }
     | WHERE condition { $$ = $2; }
     ;
 
-/** * @brief examples of conditions in WHERE */
-condition:
-    ID EQ value {
-        $$ = new ComparisonCondition($1, "=", $3);
-        free($1); free($3);
+opt_group_by:
+    /* blank */        { $$ = nullptr; }
+    | GROUP BY id_list { $$ = $3; }
+    ;
+
+opt_having:
+    /* blank */        { $$ = nullptr; }
+    | HAVING condition { $$ = $2; }
+    ;
+
+/** @brief Expression AST (arithmetic, scalar functions, aggregates, scalar subqueries) */
+expr:
+    NUMBER {
+        $$ = new LiteralExpr(Cell($1), std::to_string($1));
     }
-    | ID NEQ value {
-            $$ = new ComparisonCondition($1, "!=", $3);
-            free($1); free($3);
-    }
-    | ID GT value {
-        $$ = new ComparisonCondition($1, ">", $3);
-        free($1); free($3);
-    }
-    | ID LT value {
-        $$ = new ComparisonCondition($1, "<", $3);
-        free($1); free($3);
-    }
-    | ID GE value {
-        $$ = new ComparisonCondition($1, ">=", $3);
-        free($1); free($3);
-    }
-    | ID LE value {
-        $$ = new ComparisonCondition($1, "<=", $3);
-        free($1); free($3);
-    }
-    | ID IS TYPE_NULL {
-        $$ = new ComparisonCondition($1, "IS", "NULL");
+    | FLOAT_NUM {
+        $$ = new LiteralExpr(Cell(std::stod($1)), $1);
         free($1);
     }
-    | ID IS NOT TYPE_NULL {
-            $$ = new ComparisonCondition($1, "IS NOT", "NULL");
-            free($1);
-        }
-    | ID LIKE STR {
-        $$ = new ComparisonCondition($1, "LIKE", $3);
-        free($1); free($3);
+    | STR {
+        std::string unquoted = stripQuotesParser($1);
+        $$ = new LiteralExpr(Cell(unquoted), $1);
+        free($1);
     }
-    | ID NOT LIKE STR {
-            $$ = new ComparisonCondition($1, "NOT LIKE", $4);
-            free($1); free($4);
-        }
-    | ID IN LPAREN value_list RPAREN {
-        $$ = new InCondition($1, *$4);
-        free($1); delete $4;
+    | TYPE_NULL {
+        $$ = new LiteralExpr(Cell(), "NULL");
     }
-    | ID NOT IN LPAREN value_list RPAREN {
-        $$ = new InCondition($1, *$5, true);
-        free($1); delete $5;
+    | ID {
+        $$ = new ColumnExpr($1);
+        free($1);
     }
-    | ID BETWEEN value AND value {
-        $$ = new BetweenCondition($1, $3, $5);
-        free($1); free($3); free($5);
+    | aggregate_expr {
+        $$ = $1;
     }
-    | ID NOT BETWEEN value AND value {
-        $$ = new BetweenCondition($1, $4, $6, true);
-        free($1); free($4); free($6);
+    | scalar_func_expr {
+        $$ = $1;
+    }
+    | LPAREN select_stmt RPAREN {
+        $$ = new SubqueryExpr(std::shared_ptr<SelectStmt>($2));
+    }
+    | LPAREN expr RPAREN {
+        $$ = $2;
+    }
+    | MINUS expr %prec UMINUS {
+        $$ = new UnaryExpr('-', std::shared_ptr<Expr>($2));
+    }
+    | PLUS expr %prec UMINUS {
+        $$ = new UnaryExpr('+', std::shared_ptr<Expr>($2));
+    }
+    | expr PLUS expr {
+        $$ = new BinaryExpr('+', std::shared_ptr<Expr>($1), std::shared_ptr<Expr>($3));
+    }
+    | expr MINUS expr {
+        $$ = new BinaryExpr('-', std::shared_ptr<Expr>($1), std::shared_ptr<Expr>($3));
+    }
+    | expr STAR expr {
+        $$ = new BinaryExpr('*', std::shared_ptr<Expr>($1), std::shared_ptr<Expr>($3));
+    }
+    | expr SLASH expr {
+        $$ = new BinaryExpr('/', std::shared_ptr<Expr>($1), std::shared_ptr<Expr>($3));
+    }
+    ;
+
+expr_list:
+    expr {
+        $$ = new std::vector<std::shared_ptr<Expr>>();
+        $$->push_back(std::shared_ptr<Expr>($1));
+    }
+    | expr_list COMMA expr {
+        $1->push_back(std::shared_ptr<Expr>($3));
+        $$ = $1;
+    }
+    ;
+
+aggregate_expr:
+    COUNT LPAREN STAR RPAREN   { $$ = new AggregateExpr(AggregateExpr::AggType::COUNT, nullptr, true); }
+    | COUNT LPAREN expr RPAREN { $$ = new AggregateExpr(AggregateExpr::AggType::COUNT, std::shared_ptr<Expr>($3), false); }
+    | SUM LPAREN expr RPAREN   { $$ = new AggregateExpr(AggregateExpr::AggType::SUM,   std::shared_ptr<Expr>($3), false); }
+    | AVG LPAREN expr RPAREN   { $$ = new AggregateExpr(AggregateExpr::AggType::AVG,   std::shared_ptr<Expr>($3), false); }
+    | MIN LPAREN expr RPAREN   { $$ = new AggregateExpr(AggregateExpr::AggType::MIN,   std::shared_ptr<Expr>($3), false); }
+    | MAX LPAREN expr RPAREN   { $$ = new AggregateExpr(AggregateExpr::AggType::MAX,   std::shared_ptr<Expr>($3), false); }
+    ;
+
+scalar_func_expr:
+    UPPER LPAREN expr RPAREN {
+        $$ = new ScalarFuncExpr(ScalarFuncExpr::FuncType::UPPER, {std::shared_ptr<Expr>($3)});
+    }
+    | LOWER LPAREN expr RPAREN {
+        $$ = new ScalarFuncExpr(ScalarFuncExpr::FuncType::LOWER, {std::shared_ptr<Expr>($3)});
+    }
+    | LENGTH LPAREN expr RPAREN {
+        $$ = new ScalarFuncExpr(ScalarFuncExpr::FuncType::LENGTH, {std::shared_ptr<Expr>($3)});
+    }
+    | ABS LPAREN expr RPAREN {
+        $$ = new ScalarFuncExpr(ScalarFuncExpr::FuncType::ABS, {std::shared_ptr<Expr>($3)});
+    }
+    | ROUND LPAREN expr RPAREN {
+        $$ = new ScalarFuncExpr(ScalarFuncExpr::FuncType::ROUND, {std::shared_ptr<Expr>($3)});
+    }
+    | ROUND LPAREN expr COMMA expr RPAREN {
+        $$ = new ScalarFuncExpr(ScalarFuncExpr::FuncType::ROUND, {std::shared_ptr<Expr>($3), std::shared_ptr<Expr>($5)});
+    }
+    ;
+
+/** @brief Boolean conditions for WHERE and HAVING */
+condition:
+    expr EQ expr {
+        $$ = new ExprComparisonCondition(std::shared_ptr<Expr>($1), "=", std::shared_ptr<Expr>($3));
+    }
+    | expr NEQ expr {
+        $$ = new ExprComparisonCondition(std::shared_ptr<Expr>($1), "!=", std::shared_ptr<Expr>($3));
+    }
+    | expr GT expr {
+        $$ = new ExprComparisonCondition(std::shared_ptr<Expr>($1), ">", std::shared_ptr<Expr>($3));
+    }
+    | expr LT expr {
+        $$ = new ExprComparisonCondition(std::shared_ptr<Expr>($1), "<", std::shared_ptr<Expr>($3));
+    }
+    | expr GE expr {
+        $$ = new ExprComparisonCondition(std::shared_ptr<Expr>($1), ">=", std::shared_ptr<Expr>($3));
+    }
+    | expr LE expr {
+        $$ = new ExprComparisonCondition(std::shared_ptr<Expr>($1), "<=", std::shared_ptr<Expr>($3));
+    }
+    | expr IS TYPE_NULL {
+        $$ = new ExprComparisonCondition(std::shared_ptr<Expr>($1), "IS", nullptr);
+    }
+    | expr IS NOT TYPE_NULL {
+        $$ = new ExprComparisonCondition(std::shared_ptr<Expr>($1), "IS NOT", nullptr);
+    }
+    | expr LIKE STR {
+        auto pat = std::make_shared<LiteralExpr>(Cell(stripQuotesParser($3)), $3);
+        free($3);
+        $$ = new ExprComparisonCondition(std::shared_ptr<Expr>($1), "LIKE", std::move(pat));
+    }
+    | expr NOT LIKE STR {
+        auto pat = std::make_shared<LiteralExpr>(Cell(stripQuotesParser($4)), $4);
+        free($4);
+        $$ = new ExprComparisonCondition(std::shared_ptr<Expr>($1), "NOT LIKE", std::move(pat));
+    }
+    | expr IN LPAREN expr_list RPAREN {
+        $$ = new ExprInCondition(std::shared_ptr<Expr>($1), *$4, false);
+        delete $4;
+    }
+    | expr NOT IN LPAREN expr_list RPAREN {
+        $$ = new ExprInCondition(std::shared_ptr<Expr>($1), *$5, true);
+        delete $5;
+    }
+    | expr IN LPAREN select_stmt RPAREN {
+        $$ = new SubqueryInCondition(std::shared_ptr<Expr>($1), std::shared_ptr<SelectStmt>($4), false);
+    }
+    | expr NOT IN LPAREN select_stmt RPAREN {
+        $$ = new SubqueryInCondition(std::shared_ptr<Expr>($1), std::shared_ptr<SelectStmt>($5), true);
+    }
+    | expr BETWEEN expr AND expr {
+        $$ = new ExprBetweenCondition(std::shared_ptr<Expr>($1), std::shared_ptr<Expr>($3), std::shared_ptr<Expr>($5), false);
+    }
+    | expr NOT BETWEEN expr AND expr {
+        $$ = new ExprBetweenCondition(std::shared_ptr<Expr>($1), std::shared_ptr<Expr>($4), std::shared_ptr<Expr>($6), true);
     }
     | NOT condition {
         $$ = new NotCondition(std::unique_ptr<WhereClause>($2));
@@ -246,7 +364,7 @@ condition:
     | condition AND condition {
         $$ = new LogicalCondition(std::unique_ptr<WhereClause>($1), "AND", std::unique_ptr<WhereClause>($3));
     }
-    | condition OR condition  {
+    | condition OR condition {
         $$ = new LogicalCondition(std::unique_ptr<WhereClause>($1), "OR", std::unique_ptr<WhereClause>($3));
     }
     | LPAREN condition RPAREN {
@@ -254,44 +372,43 @@ condition:
     }
     ;
 
-/** @brief Identifier string type definition */
 id_list:
     ID { $$ = new std::vector<std::string>(); $$->push_back($1); free($1); }
     | id_list COMMA ID { $1->push_back($3); $$ = $1; free($3); }
     ;
 
-/** @brief Schema definition (CREATE TABLE) */
+/** @brief Schema definition (CREATE TABLE) and CTAS (CREATE TABLE ... AS SELECT ...) */
 create_stmt:
     CREATE TABLE ID LPAREN column_defs RPAREN {
         $$ = new CreateStmt($3, *$5);
         free($3); delete $5;
     }
+    | CREATE TABLE ID AS select_stmt {
+        $$ = new CreateStmt($3, std::unique_ptr<SelectStmt>($5));
+        free($3);
+    }
     ;
 
-// COLUMNS
 column_defs:
     column_def { $$ = new std::vector<ColumnDef>(); $$->push_back(*$1); delete $1; }
     | column_defs COMMA column_def { $1->push_back(*$3); $$ = $1; delete $3; }
     ;
 
-// $1, $3 -> pseudo-identification variables in Bison
 column_def:
-    ID data_type { $$ = new ColumnDef{$1, $2}; free($1); }
+    ID data_type { $$ = new ColumnDef{$1, $2}; free($1); free($2); }
     ;
 
-// optional column for ADD (COLUMN)
 opt_column:
     /* blank */ { $$ = nullptr; }
     | COLUMN    { $$ = nullptr; }
     ;
 
-/** @brief Possible data types in CREATE TABLE statement */
 data_type:
-    TYPE_INT      { $$ = strdup("INT"); }
-    | TYPE_STRING { $$ = strdup("STRING"); }
-    | TYPE_BOOL   { $$ = strdup("BOOL"); }
-    | TYPE_DOUBLE { $$ = strdup("DOUBLE"); }
-    | TYPE_FLOAT  { $$ = strdup("FLOAT"); }
+    TYPE_INT       { $$ = strdup("INT"); }
+    | TYPE_STRING  { $$ = strdup("STRING"); }
+    | TYPE_BOOL    { $$ = strdup("BOOL"); }
+    | TYPE_DOUBLE  { $$ = strdup("DOUBLE"); }
+    | TYPE_FLOAT   { $$ = strdup("FLOAT"); }
     | TYPE_NUMERIC { $$ = strdup("NUMERIC"); }
     ;
 
@@ -310,11 +427,10 @@ insert_stmt:
     }
     ;
 
-/** @brief Many lists of values to insert into table */
 values_lists:
     values_lists COMMA LPAREN value_list RPAREN {
-        $1->push_back(*$4); // $1 -> vector<vector<string>>*
-        delete $4;          // $4 -> vector<string>*
+        $1->push_back(*$4);
+        delete $4;
         $$ = $1;
     }
     | LPAREN value_list RPAREN {
@@ -324,19 +440,19 @@ values_lists:
     }
     ;
 
-/** @brief List of values to insert into table */
 value_list:
     value_list COMMA value {
         $1->push_back($3);
+        free($3);
         $$ = $1;
     }
     | value {
         $$ = new std::vector<std::string>();
         $$->push_back($1);
+        free($1);
     }
     ;
 
-/** @brief Delete row from table (DELETE FROM) function definitions */
 delete_stmt:
     DELETE FROM ID where_clause {
         auto* del = new DeleteStmt($3);
@@ -346,12 +462,11 @@ delete_stmt:
     }
     ;
 
-/** @brief Data update (UPDATE) */
+/** @brief Data update (UPDATE) supporting multi-column expressions */
 update_stmt:
     UPDATE ID SET assignment_list where_clause {
         auto* upd = new UpdateStmt($2, *$4);
         if ($5) {
-            // if WHERE condition
             upd->setWhere(std::unique_ptr<WhereClause>($5));
         }
         $$ = upd;
@@ -360,26 +475,23 @@ update_stmt:
     }
     ;
 
-/** @brief Comma-separated list of column = value assignments in UPDATE */
 assignment_list:
-    ID EQ value {
-        $$ = new std::map<std::string, std::string>();
-        (*$$)[$1] = $3;
-        free($1); free($3);
+    ID EQ expr {
+        $$ = new std::vector<UpdateStmt::ExprAssignment>();
+        $$->push_back({$1, std::shared_ptr<Expr>($3)});
+        free($1);
     }
-    | assignment_list COMMA ID EQ value {
-        (*$1)[$3] = $5;
+    | assignment_list COMMA ID EQ expr {
+        $1->push_back({$3, std::shared_ptr<Expr>($5)});
         $$ = $1;
-        free($3); free($5);
+        free($3);
     }
     ;
 
-/** @brief Table removal (DROP TABLE) function definitions */
 drop_table_stmt:
     DROP TABLE ID { $$ = new DropTableStmt($3); free($3); }
     ;
 
-/** @brief Table modification (ALTER TABLE) */
 alter_table_stmt:
     ALTER TABLE ID DROP COLUMN ID {
         $$ = new AlterTableStmt($3, $6, AlterTableStmt::DROP);
@@ -387,9 +499,9 @@ alter_table_stmt:
     }
     | ALTER TABLE ID ADD opt_column ID data_type {
         Cell::Type t = Cell::TEXT;
-        std::string st($7); // $7 to teraz data_type
+        std::string st($7);
         if (st == "INT") t = Cell::INT;
-        else if (st == "DOUBLE") t = Cell::DOUBLE;
+        else if (st == "DOUBLE" || st == "FLOAT" || st == "NUMERIC") t = Cell::DOUBLE;
         else if (st == "BOOL") t = Cell::BOOL;
 
         $$ = new AlterTableStmt($3, $6, t, AlterTableStmt::ADD);
@@ -398,73 +510,61 @@ alter_table_stmt:
     }
     ;
 
-/** @brief single item in ORDER BY: column name with optional ASC/DESC */
 order_by_item:
-    ID opt_asc_desc {
-        $$ = new SelectStmt::OrderByItem{$1, $2};
-        free($1);
+    expr opt_asc_desc {
+        if (auto* colExpr = dynamic_cast<ColumnExpr*>($1)) {
+            std::string colName = colExpr->getColumnName();
+            delete $1;
+            $$ = new SelectStmt::OrderByItem{std::move(colName), $2, nullptr};
+        } else {
+            $$ = new SelectStmt::OrderByItem{"", $2, std::shared_ptr<Expr>($1)};
+        }
     }
     ;
 
-/** @brief comma-separated list of ORDER BY items */
 order_by_list:
     order_by_item {
         $$ = new std::vector<SelectStmt::OrderByItem>();
-        $$->push_back(*$1);
+        $$->push_back(std::move(*$1));
         delete $1;
     }
     | order_by_list COMMA order_by_item {
-        $1->push_back(*$3);
+        $1->push_back(std::move(*$3));
         $$ = $1;
         delete $3;
     }
     ;
 
-/** @brief sorting (ORDER BY) function definitions */
 opt_order_by:
-    /* blank */ { $$ = nullptr; }
+    /* blank */            { $$ = nullptr; }
     | ORDER BY order_by_list { $$ = $3; }
     ;
 
-/** @brief optional option ASC / DESC used in ORDER BY function */
 opt_asc_desc:
-    /* blank */ { $$ = true; } // default
+    /* blank */ { $$ = true; }
     | ASC       { $$ = true; }
     | DESC      { $$ = false; }
     ;
 
-/** @brief limit */
 optional_limit:
-    LIMIT NUMBER { $$ = $2; }
+    LIMIT NUMBER  { $$ = $2; }
     | /* empty */ { $$ = -1; }
+    ;
 
-/** @brief offset  */
 optional_offset:
     OFFSET NUMBER { $$ = $2; }
     | /* empty */ { $$ = 0; }
-
-/** * @brief Possible column types to display in table */
-columns:
-    STAR      { $$ = new std::vector<std::string>{"*"}; }
-    | id_list { $$ = $1; }
-    | aggregate_func {
-        $$ = new std::vector<std::string>{"AGGREGATE_PLACEHOLDER"};
-    }
     ;
 
-/** @brief Aggregate function definitions */
-aggregate_func:
-      COUNT LPAREN STAR RPAREN   { $$.type = SelectStmt::Aggregate::COUNT; $$.col = strdup("*"); }
-    | COUNT LPAREN ID RPAREN     { $$.type = SelectStmt::Aggregate::COUNT; $$.col = $3; }
-    | SUM LPAREN ID RPAREN       { $$.type = SelectStmt::Aggregate::SUM;   $$.col = $3; }
-    | AVG LPAREN ID RPAREN       { $$.type = SelectStmt::Aggregate::AVG;   $$.col = $3; }
-    | MIN LPAREN ID RPAREN       { $$.type = SelectStmt::Aggregate::MIN;   $$.col = $3; }
-    | MAX LPAREN ID RPAREN       { $$.type = SelectStmt::Aggregate::MAX;   $$.col = $3; }
-    ;
-
-/** * @brief Possible types used in conditions in WHERE clause */
 value:
     NUMBER { $$ = strdup(std::to_string($1).c_str()); }
+    | MINUS NUMBER { $$ = strdup(std::to_string(-$2).c_str()); }
+    | FLOAT_NUM { $$ = $1; }
+    | MINUS FLOAT_NUM {
+        std::string neg = std::string("-") + $2;
+        free($2);
+        $$ = strdup(neg.c_str());
+    }
     | STR { $$ = $1; }
     | ID { $$ = $1; }
     | TYPE_NULL { $$ = strdup("NULL"); }
@@ -472,10 +572,6 @@ value:
 
 %%
 
-
-/** * @brief Syntax error handler.
- * Automatically called by Bison when it encounters an invalid token sequence.
- */
 void yyerror(const char *s) {
     std::string token;
     if (yytext) {
@@ -487,5 +583,6 @@ void yyerror(const char *s) {
     std::string errMsg = "Syntax Error at line " + std::to_string(yylineno) +
                          " near token '" + token + "'";
 
+    gui_error = errMsg;
     gui_log.push_back("Error: " + errMsg);
 }
