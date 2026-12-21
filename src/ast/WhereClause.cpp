@@ -4,9 +4,14 @@
 #include <stdexcept>
 #include "storage/Cell.hpp"
 
+// helper method for checking if a string is quoted
+static bool isQuoted(const std::string& s) {
+    return s.size() >= 2 && ((s.front() == '\'' && s.back() == '\'') || (s.front() == '\"' && s.back() == '\"'));
+}
+
 // helper method for removing '' and ""
 static std::string clearQuotes(std::string s) {
-    if (s.size() >= 2 && ((s.front() == '\'' && s.back() == '\'') || (s.front() == '\"' && s.back() == '\"'))) {
+    if (isQuoted(s)) {
         return s.substr(1, s.size() - 2);
     }
     return s;
@@ -19,6 +24,15 @@ static size_t getColIdx(const Table& table, const std::string& colName) {
         if (cols[i].getName() == colName) return i;
     }
     throw std::invalid_argument("Column not found: " + colName);
+}
+
+// helper method returning column index if found, or size_t(-1) otherwise
+static size_t findColIdx(const Table& table, const std::string& colName) {
+    const auto& cols = table.getColumns();
+    for (size_t i = 0; i < cols.size(); ++i) {
+        if (cols[i].getName() == colName) return i;
+    }
+    return size_t(-1);
 }
 
 // helper method that creates a Cell object with the correct type
@@ -42,7 +56,7 @@ ComparisonCondition::ComparisonCondition(std::string col, std::string oper, std:
     else if (op == "<") opType = OpType::LT;
     else if (op == ">=") opType = OpType::GTE;
     else if (op == "<=") opType = OpType::LTE;
-    else if (op == "!=") opType = OpType::NEQ;
+    else if (op == "!=" || op == "<>") opType = OpType::NEQ;
     else if (op == "IS") opType = OpType::IS_NULL;
     else if (op == "IS NOT") opType = OpType::IS_NOT_NULL;
     else if (op == "LIKE") opType = OpType::LIKE;
@@ -78,11 +92,42 @@ ComparisonCondition::ComparisonCondition(std::string col, std::string oper, std:
 void ComparisonCondition::prepare(const Table& table) const {
     cachedTable = &table;
     cachedColIdx = getColIdx(table, column);
+    cachedRightColIdx = size_t(-1);
+    isColumnComparison = false;
+
     if (opType != OpType::IS_NULL && opType != OpType::IS_NOT_NULL) {
+        bool supportsColCompare = (opType == OpType::EQ || opType == OpType::NEQ ||
+                                   opType == OpType::GT || opType == OpType::LT ||
+                                   opType == OpType::GTE || opType == OpType::LTE);
+        if (supportsColCompare && !isQuoted(value)) {
+            size_t rightIdx = findColIdx(table, value);
+            if (rightIdx != size_t(-1)) {
+                cachedRightColIdx = rightIdx;
+                isColumnComparison = true;
+                prepared = true;
+                return;
+            }
+        }
         Cell::Type type = table.getColumns()[cachedColIdx].getType();
         cachedLiteral = createLiteralCell(value, type);
     }
     prepared = true;
+}
+
+bool ComparisonCondition::evaluatePair(const Cell& lhs, const Cell& rhs) const {
+    // In SQL, any comparison against NULL with relational/equality operators evaluates to UNKNOWN (false)
+    if (lhs.isNull() || rhs.isNull()) {
+        return false;
+    }
+    switch (opType) {
+        case OpType::EQ:  return lhs == rhs;
+        case OpType::GT:  return lhs >  rhs;
+        case OpType::LT:  return lhs <  rhs;
+        case OpType::GTE: return lhs >= rhs;
+        case OpType::LTE: return lhs <= rhs;
+        case OpType::NEQ: return lhs != rhs;
+        default:          return false;
+    }
 }
 
 bool ComparisonCondition::evaluateCell(const Cell& valInTable) const {
@@ -112,6 +157,9 @@ bool ComparisonCondition::evaluate(const Table& table, const std::vector<Cell>& 
         prepare(table);
     }
     const Cell& valInTable = row[cachedColIdx];
+    if (isColumnComparison) {
+        return evaluatePair(valInTable, row[cachedRightColIdx]);
+    }
     return evaluateCell(valInTable);
 }
 
@@ -124,6 +172,13 @@ bool ComparisonCondition::evaluate(const Table& table, size_t rowIndex) const {
     }
     if (opType == OpType::IS_NOT_NULL) {
         return !table.getColumns()[cachedColIdx].isNull(rowIndex);
+    }
+    if (isColumnComparison) {
+        const auto& cols = table.getColumns();
+        if (cols[cachedColIdx].isNull(rowIndex) || cols[cachedRightColIdx].isNull(rowIndex)) {
+            return false;
+        }
+        return evaluatePair(cols[cachedColIdx].get(rowIndex), cols[cachedRightColIdx].get(rowIndex));
     }
     if (table.getColumns()[cachedColIdx].isNull(rowIndex)) {
         if (opType == OpType::EQ) return cachedLiteral.isNull();
@@ -177,6 +232,25 @@ void LogicalCondition::print() const {
     std::cout << ")";
 }
 
+// NotCondition
+void NotCondition::prepare(const Table& table) const {
+    if (inner) inner->prepare(table);
+}
+
+bool NotCondition::evaluate(const Table& table, const std::vector<Cell>& row) const {
+    return inner ? !inner->evaluate(table, row) : false;
+}
+
+bool NotCondition::evaluate(const Table& table, size_t rowIndex) const {
+    return inner ? !inner->evaluate(table, rowIndex) : false;
+}
+
+void NotCondition::print() const {
+    std::cout << "NOT (";
+    if (inner) inner->print();
+    std::cout << ")";
+}
+
 // BetweenCondition
 void BetweenCondition::prepare(const Table& table) const {
     cachedTable = &table;
@@ -192,7 +266,9 @@ bool BetweenCondition::evaluate(const Table& table, const std::vector<Cell>& row
         prepare(table);
     }
     const Cell& v = row[cachedColIdx];
-    return v >= cachedMin && v <= cachedMax;
+    if (v.isNull()) return false;
+    bool inRange = (v >= cachedMin && v <= cachedMax);
+    return negated ? !inRange : inRange;
 }
 
 bool BetweenCondition::evaluate(const Table& table, size_t rowIndex) const {
@@ -203,11 +279,12 @@ bool BetweenCondition::evaluate(const Table& table, size_t rowIndex) const {
         return false;
     }
     Cell v = table.getColumns()[cachedColIdx].get(rowIndex);
-    return v >= cachedMin && v <= cachedMax;
+    bool inRange = (v >= cachedMin && v <= cachedMax);
+    return negated ? !inRange : inRange;
 }
 
 void BetweenCondition::print() const {
-    std::cout << column << " BETWEEN " << valMin << " AND " << valMax;
+    std::cout << column << (negated ? " NOT BETWEEN " : " BETWEEN ") << valMin << " AND " << valMax;
 }
 
 // InCondition
@@ -228,10 +305,21 @@ bool InCondition::evaluate(const Table& table, const std::vector<Cell>& row) con
         prepare(table);
     }
     const Cell& v = row[cachedColIdx];
+    if (v.isNull()) return false;
+    bool found = false;
+    bool hasNullLiteral = false;
     for (const auto& lit : cachedValues) {
-        if (v == lit) return true;
+        if (lit.isNull()) {
+            hasNullLiteral = true;
+        } else if (v == lit) {
+            found = true;
+            break;
+        }
     }
-    return false;
+    if (negated) {
+        return !found && !hasNullLiteral;
+    }
+    return found;
 }
 
 bool InCondition::evaluate(const Table& table, size_t rowIndex) const {
@@ -242,14 +330,24 @@ bool InCondition::evaluate(const Table& table, size_t rowIndex) const {
         return false;
     }
     Cell v = table.getColumns()[cachedColIdx].get(rowIndex);
+    bool found = false;
+    bool hasNullLiteral = false;
     for (const auto& lit : cachedValues) {
-        if (v == lit) return true;
+        if (lit.isNull()) {
+            hasNullLiteral = true;
+        } else if (v == lit) {
+            found = true;
+            break;
+        }
     }
-    return false;
+    if (negated) {
+        return !found && !hasNullLiteral;
+    }
+    return found;
 }
 
 void InCondition::print() const {
-    std::cout << column << " IN (";
+    std::cout << column << (negated ? " NOT IN (" : " IN (");
     for (size_t i = 0; i < values.size(); ++i) {
         std::cout << values[i] << (i == values.size() - 1 ? "" : ", ");
     }

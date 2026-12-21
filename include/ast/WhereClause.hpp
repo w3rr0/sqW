@@ -73,10 +73,13 @@ private:
 
     mutable const Table* cachedTable = nullptr;
     mutable size_t cachedColIdx = size_t(-1);
+    mutable size_t cachedRightColIdx = size_t(-1);
+    mutable bool isColumnComparison = false;
     mutable Cell cachedLiteral;
     mutable bool prepared = false;
 
     bool evaluateCell(const Cell& valInTable) const;
+    bool evaluatePair(const Cell& lhs, const Cell& rhs) const;
 
 public:
     /**
@@ -135,8 +138,28 @@ public:
 };
 
 /**
+ * @class NotCondition
+ * @brief Handles unary logical negation (NOT condition).
+ */
+class NotCondition : public WhereClause {
+private:
+    std::unique_ptr<WhereClause> inner;
+
+public:
+    explicit NotCondition(std::unique_ptr<WhereClause> cond)
+        : inner(std::move(cond)) {}
+
+    void prepare(const Table& table) const override;
+    bool evaluate(const Table& table, const std::vector<Cell>& row) const override;
+    bool evaluate(const Table& table, size_t rowIndex) const override;
+    void print() const override;
+
+    const std::unique_ptr<WhereClause>& getInner() const { return inner; }
+};
+
+/**
  * @class BetweenCondition
- * @brief Handles the BETWEEN condition (col BETWEEN val1 AND val2).
+ * @brief Handles the BETWEEN / NOT BETWEEN condition (col [NOT] BETWEEN val1 AND val2).
  */
 class BetweenCondition : public WhereClause {
 private:
@@ -146,6 +169,8 @@ private:
     std::string valMin;
     /** The maximum boundary value. */
     std::string valMax;
+    /** Whether this is a NOT BETWEEN condition. */
+    bool negated = false;
 
     mutable const Table* cachedTable = nullptr;
     mutable size_t cachedColIdx = size_t(-1);
@@ -159,9 +184,10 @@ public:
      * @param col The name of the target column.
      * @param min The minimum value of the range.
      * @param max The maximum value of the range.
+     * @param isNegated True for NOT BETWEEN, false for BETWEEN.
      */
-    BetweenCondition(std::string col, std::string min, std::string max)
-        : column(std::move(col)), valMin(std::move(min)), valMax(std::move(max)) {}
+    BetweenCondition(std::string col, std::string min, std::string max, bool isNegated = false)
+        : column(std::move(col)), valMin(std::move(min)), valMax(std::move(max)), negated(isNegated) {}
 
     void prepare(const Table& table) const override;
     bool evaluate(const Table& table, const std::vector<Cell>& row) const override;
@@ -171,11 +197,12 @@ public:
     const std::string& getColumn() const { return column; }
     const std::string& getMin() const { return valMin; }
     const std::string& getMax() const { return valMax; }
+    bool isNegated() const { return negated; }
 };
 
 /**
  * @class InCondition
- * @brief Handles the IN condition (col IN (val1, val2, ...)).
+ * @brief Handles the IN / NOT IN condition (col [NOT] IN (val1, val2, ...)).
  */
 class InCondition : public WhereClause {
 private:
@@ -183,6 +210,8 @@ private:
     std::string column;
     /** List of allowed values. */
     std::vector<std::string> values;
+    /** Whether this is a NOT IN condition. */
+    bool negated = false;
 
     mutable const Table* cachedTable = nullptr;
     mutable size_t cachedColIdx = size_t(-1);
@@ -194,9 +223,10 @@ public:
      * @brief Constructs a new InCondition object.
      * @param col The name of the target column.
      * @param vals A vector of string values to match against.
+     * @param isNegated True for NOT IN, false for IN.
      */
-    InCondition(std::string col, std::vector<std::string> vals)
-        : column(std::move(col)), values(std::move(vals)) {}
+    InCondition(std::string col, std::vector<std::string> vals, bool isNegated = false)
+        : column(std::move(col)), values(std::move(vals)), negated(isNegated) {}
 
     void prepare(const Table& table) const override;
     bool evaluate(const Table& table, const std::vector<Cell>& row) const override;
@@ -205,4 +235,5 @@ public:
 
     const std::string& getColumn() const { return column; }
     const std::vector<std::string>& getValues() const { return values; }
+    bool isNegated() const { return negated; }
 };
