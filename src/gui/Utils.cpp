@@ -312,9 +312,9 @@ void Utils::applyTheme(Theme theme) {
 // method that renders SQL text with syntax highlighting using Regex
 void Utils::renderColoredSQL(const std::string& text, bool isGui) {
     // sql keywords
-    static std::regex regKeywords("\\b(SELECT|FROM|WHERE|CREATE|TABLE|INSERT|INTO|VALUES|UPDATE|DELETE|SET|DROP|"
+    static std::regex regKeywords("\\b(SELECT|FROM|WHERE|GROUP|HAVING|AS|CREATE|TABLE|INSERT|INTO|VALUES|UPDATE|DELETE|SET|DROP|"
                                   "COLUMN|ALTER|ADD|LIMIT|OFFSET|DISTINCT|IS|NOT|AND|OR|ORDER|BY|ASC|DESC|BETWEEN|"
-                                  "LIKE|IN|COUNT|MIN|MAX|SUM|SHOW|TABLES)\\b", std::regex_constants::icase);
+                                  "LIKE|IN|COUNT|AVG|MIN|MAX|SUM|UPPER|LOWER|LENGTH|ABS|ROUND|SHOW|TABLES)\\b", std::regex_constants::icase);
     // sql data types
     static std::regex regTypes("\\b(INT|INTEGER|STRING|TEXT|VARCHAR|BOOL|BOOLEAN|DOUBLE|FLOAT|NULL)\\b",
                                     std::regex_constants::icase);

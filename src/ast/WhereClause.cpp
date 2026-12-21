@@ -1,4 +1,5 @@
 #include "ast/WhereClause.hpp"
+#include "ast/SelectStmt.hpp"
 #include <iostream>
 #include <regex>
 #include <stdexcept>
@@ -224,6 +225,16 @@ bool LogicalCondition::evaluate(const Table& table, size_t rowIndex) const {
     return false;
 }
 
+bool LogicalCondition::evaluateGroup(const Table& table, const std::vector<size_t>& groupRows) const {
+    if (logicalOp == LogicalOp::AND) {
+        return left && left->evaluateGroup(table, groupRows) && right && right->evaluateGroup(table, groupRows);
+    }
+    if (logicalOp == LogicalOp::OR) {
+        return (left && left->evaluateGroup(table, groupRows)) || (right && right->evaluateGroup(table, groupRows));
+    }
+    return false;
+}
+
 void LogicalCondition::print() const {
     std::cout << "(";
     if (left) left->print();
@@ -243,6 +254,10 @@ bool NotCondition::evaluate(const Table& table, const std::vector<Cell>& row) co
 
 bool NotCondition::evaluate(const Table& table, size_t rowIndex) const {
     return inner ? !inner->evaluate(table, rowIndex) : false;
+}
+
+bool NotCondition::evaluateGroup(const Table& table, const std::vector<size_t>& groupRows) const {
+    return inner ? !inner->evaluateGroup(table, groupRows) : false;
 }
 
 void NotCondition::print() const {
@@ -352,4 +367,247 @@ void InCondition::print() const {
         std::cout << values[i] << (i == values.size() - 1 ? "" : ", ");
     }
     std::cout << ")";
+}
+
+// ---------------- Helper for LIKE regex ----------------
+static bool compileLikeRegex(const std::string& rawPattern, std::regex& outRegex) {
+    std::string regexPattern = clearQuotes(rawPattern);
+    size_t pos = 0;
+    while ((pos = regexPattern.find('%', pos)) != std::string::npos) {
+        regexPattern.replace(pos, 1, ".*");
+        pos += 2;
+    }
+    pos = 0;
+    while ((pos = regexPattern.find('_', pos)) != std::string::npos) {
+        regexPattern.replace(pos, 1, ".");
+        pos += 1;
+    }
+    try {
+        outRegex = std::regex(regexPattern, std::regex_constants::icase);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+// ---------------- ExprComparisonCondition ----------------
+
+ExprComparisonCondition::ExprComparisonCondition(std::shared_ptr<Expr> lhs, std::string oper, std::shared_ptr<Expr> rhs)
+    : left(std::move(lhs)), op(std::move(oper)), right(std::move(rhs)) {
+    using OpType = ComparisonCondition::OpType;
+    if (op == "=") opType = OpType::EQ;
+    else if (op == ">") opType = OpType::GT;
+    else if (op == "<") opType = OpType::LT;
+    else if (op == ">=") opType = OpType::GTE;
+    else if (op == "<=") opType = OpType::LTE;
+    else if (op == "!=" || op == "<>") opType = OpType::NEQ;
+    else if (op == "IS") opType = OpType::IS_NULL;
+    else if (op == "IS NOT") opType = OpType::IS_NOT_NULL;
+    else if (op == "LIKE") opType = OpType::LIKE;
+    else if (op == "NOT LIKE") opType = OpType::NOT_LIKE;
+    else opType = OpType::UNKNOWN;
+
+    if ((opType == OpType::LIKE || opType == OpType::NOT_LIKE) && right) {
+        if (auto* lit = dynamic_cast<LiteralExpr*>(right.get())) {
+            if (lit->getValue().getType() == Cell::TEXT) {
+                regexValid = compileLikeRegex(lit->getValue().as<std::string>(), regexObj);
+            }
+        }
+    }
+}
+
+void ExprComparisonCondition::prepare(const Table& table) const {
+    if (left) left->prepare(table);
+    if (right) right->prepare(table);
+}
+
+bool ExprComparisonCondition::compareCells(const Cell& lhs, const Cell& rhs) const {
+    using OpType = ComparisonCondition::OpType;
+    if (opType == OpType::IS_NULL) return lhs.isNull();
+    if (opType == OpType::IS_NOT_NULL) return !lhs.isNull();
+
+    if (opType == OpType::LIKE || opType == OpType::NOT_LIKE) {
+        if (lhs.getType() != Cell::TEXT) return false;
+        if (regexValid) {
+            bool matched = std::regex_match(lhs.as<std::string>(), regexObj);
+            return (opType == OpType::LIKE) ? matched : !matched;
+        }
+        if (rhs.getType() != Cell::TEXT) return false;
+        std::regex dynamicRegex;
+        if (!compileLikeRegex(rhs.as<std::string>(), dynamicRegex)) return false;
+        bool matched = std::regex_match(lhs.as<std::string>(), dynamicRegex);
+        return (opType == OpType::LIKE) ? matched : !matched;
+    }
+
+    if (lhs.isNull() || rhs.isNull()) return false;
+
+    switch (opType) {
+        case OpType::EQ:  return lhs == rhs;
+        case OpType::GT:  return lhs >  rhs;
+        case OpType::LT:  return lhs <  rhs;
+        case OpType::GTE: return lhs >= rhs;
+        case OpType::LTE: return lhs <= rhs;
+        case OpType::NEQ: return lhs != rhs;
+        default:          return false;
+    }
+}
+
+bool ExprComparisonCondition::evaluate(const Table& table, const std::vector<Cell>& row) const {
+    Cell lhs = left ? left->evaluateRow(table, row) : Cell();
+    Cell rhs = right ? right->evaluateRow(table, row) : Cell();
+    return compareCells(lhs, rhs);
+}
+
+bool ExprComparisonCondition::evaluate(const Table& table, size_t rowIndex) const {
+    Cell lhs = left ? left->evaluateRow(table, rowIndex) : Cell();
+    Cell rhs = right ? right->evaluateRow(table, rowIndex) : Cell();
+    return compareCells(lhs, rhs);
+}
+
+bool ExprComparisonCondition::evaluateGroup(const Table& table, const std::vector<size_t>& groupRows) const {
+    Cell lhs = left ? left->evaluateGroup(table, groupRows) : Cell();
+    Cell rhs = right ? right->evaluateGroup(table, groupRows) : Cell();
+    return compareCells(lhs, rhs);
+}
+
+void ExprComparisonCondition::print() const {
+    std::cout << (left ? left->defaultName() : "?") << " " << op;
+    if (right) std::cout << " " << right->defaultName();
+}
+
+// ---------------- ExprBetweenCondition ----------------
+
+void ExprBetweenCondition::prepare(const Table& table) const {
+    if (target) target->prepare(table);
+    if (low) low->prepare(table);
+    if (high) high->prepare(table);
+}
+
+bool ExprBetweenCondition::evalCells(const Cell& v, const Cell& lo, const Cell& hi) const {
+    if (v.isNull() || lo.isNull() || hi.isNull()) return false;
+    bool inRange = (v >= lo && v <= hi);
+    return negated ? !inRange : inRange;
+}
+
+bool ExprBetweenCondition::evaluate(const Table& table, const std::vector<Cell>& row) const {
+    return evalCells(target->evaluateRow(table, row), low->evaluateRow(table, row), high->evaluateRow(table, row));
+}
+
+bool ExprBetweenCondition::evaluate(const Table& table, size_t rowIndex) const {
+    return evalCells(target->evaluateRow(table, rowIndex), low->evaluateRow(table, rowIndex), high->evaluateRow(table, rowIndex));
+}
+
+bool ExprBetweenCondition::evaluateGroup(const Table& table, const std::vector<size_t>& groupRows) const {
+    return evalCells(target->evaluateGroup(table, groupRows), low->evaluateGroup(table, groupRows), high->evaluateGroup(table, groupRows));
+}
+
+void ExprBetweenCondition::print() const {
+    std::cout << target->defaultName() << (negated ? " NOT BETWEEN " : " BETWEEN ")
+              << low->defaultName() << " AND " << high->defaultName();
+}
+
+// ---------------- ExprInCondition ----------------
+
+void ExprInCondition::prepare(const Table& table) const {
+    if (target) target->prepare(table);
+    for (const auto& item : list) {
+        if (item) item->prepare(table);
+    }
+}
+
+bool ExprInCondition::evaluate(const Table& table, const std::vector<Cell>& row) const {
+    Cell v = target->evaluateRow(table, row);
+    if (v.isNull()) return false;
+    bool found = false;
+    bool hasNull = false;
+    for (const auto& item : list) {
+        Cell lit = item->evaluateRow(table, row);
+        if (lit.isNull()) hasNull = true;
+        else if (v == lit) { found = true; break; }
+    }
+    return negated ? (!found && !hasNull) : found;
+}
+
+bool ExprInCondition::evaluate(const Table& table, size_t rowIndex) const {
+    Cell v = target->evaluateRow(table, rowIndex);
+    if (v.isNull()) return false;
+    bool found = false;
+    bool hasNull = false;
+    for (const auto& item : list) {
+        Cell lit = item->evaluateRow(table, rowIndex);
+        if (lit.isNull()) hasNull = true;
+        else if (v == lit) { found = true; break; }
+    }
+    return negated ? (!found && !hasNull) : found;
+}
+
+bool ExprInCondition::evaluateGroup(const Table& table, const std::vector<size_t>& groupRows) const {
+    Cell v = target->evaluateGroup(table, groupRows);
+    if (v.isNull()) return false;
+    bool found = false;
+    bool hasNull = false;
+    for (const auto& item : list) {
+        Cell lit = item->evaluateGroup(table, groupRows);
+        if (lit.isNull()) hasNull = true;
+        else if (v == lit) { found = true; break; }
+    }
+    return negated ? (!found && !hasNull) : found;
+}
+
+void ExprInCondition::print() const {
+    std::cout << target->defaultName() << (negated ? " NOT IN (...)" : " IN (...)");
+}
+
+// ---------------- SubqueryInCondition ----------------
+
+void SubqueryInCondition::evaluateSubqueryOnce() const {
+    cachedSet.clear();
+    hasNullInResult = false;
+    if (!subquery) {
+        evaluated = true;
+        return;
+    }
+    SelectStmt::QueryResult res = subquery->evaluateResult();
+    if (res.headers.size() != 1) {
+        throw std::runtime_error("IN subquery must return exactly 1 column");
+    }
+    for (const auto& r : res.rows) {
+        if (r[0].isNull()) {
+            hasNullInResult = true;
+        } else {
+            cachedSet.insert(r[0]);
+        }
+    }
+    evaluated = true;
+}
+
+void SubqueryInCondition::prepare(const Table& table) const {
+    if (target) target->prepare(table);
+    evaluateSubqueryOnce();
+}
+
+bool SubqueryInCondition::checkCell(const Cell& v) const {
+    if (!evaluated) evaluateSubqueryOnce();
+    if (v.isNull()) return false;
+    bool found = (cachedSet.find(v) != cachedSet.end());
+    if (negated) {
+        return !found && !hasNullInResult;
+    }
+    return found;
+}
+
+bool SubqueryInCondition::evaluate(const Table& table, const std::vector<Cell>& row) const {
+    return checkCell(target->evaluateRow(table, row));
+}
+
+bool SubqueryInCondition::evaluate(const Table& table, size_t rowIndex) const {
+    return checkCell(target->evaluateRow(table, rowIndex));
+}
+
+bool SubqueryInCondition::evaluateGroup(const Table& table, const std::vector<size_t>& groupRows) const {
+    return checkCell(target->evaluateGroup(table, groupRows));
+}
+
+void SubqueryInCondition::print() const {
+    std::cout << target->defaultName() << (negated ? " NOT IN (SELECT ...)" : " IN (SELECT ...)");
 }

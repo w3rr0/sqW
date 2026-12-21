@@ -8,8 +8,12 @@
 #include <memory>
 #include <iostream>
 #include <regex>
+#include <unordered_set>
 #include <storage/Cell.hpp>
 #include <storage/Table.hpp>
+#include "ast/Expr.hpp"
+
+class SelectStmt;
 
 /**
  * @class WhereClause
@@ -43,6 +47,14 @@ public:
      */
     virtual bool evaluate(const Table& table, size_t rowIndex) const {
         return evaluate(table, table.getRow(rowIndex));
+    }
+
+    /**
+     * @brief Evaluates the condition over a group of rows (used by HAVING).
+     */
+    virtual bool evaluateGroup(const Table& table, const std::vector<size_t>& groupRows) const {
+        if (groupRows.empty()) return false;
+        return evaluate(table, groupRows[0]);
     }
 
     /** @brief Prints the condition structure.*/
@@ -130,6 +142,7 @@ public:
     void prepare(const Table& table) const override;
     bool evaluate(const Table& table, const std::vector<Cell>& row) const override;
     bool evaluate(const Table& table, size_t rowIndex) const override;
+    bool evaluateGroup(const Table& table, const std::vector<size_t>& groupRows) const override;
     void print() const override;
 
     const std::unique_ptr<WhereClause>& getLeft() const { return left; }
@@ -152,6 +165,7 @@ public:
     void prepare(const Table& table) const override;
     bool evaluate(const Table& table, const std::vector<Cell>& row) const override;
     bool evaluate(const Table& table, size_t rowIndex) const override;
+    bool evaluateGroup(const Table& table, const std::vector<size_t>& groupRows) const override;
     void print() const override;
 
     const std::unique_ptr<WhereClause>& getInner() const { return inner; }
@@ -236,4 +250,105 @@ public:
     const std::string& getColumn() const { return column; }
     const std::vector<std::string>& getValues() const { return values; }
     bool isNegated() const { return negated; }
+};
+
+/**
+ * @class ExprComparisonCondition
+ * @brief Expression-based comparison (=, !=, <>, <, <=, >, >=, IS NULL, IS NOT NULL, LIKE, NOT LIKE).
+ * Supports arithmetic, scalar functions, aggregates (in HAVING), and scalar subqueries.
+ */
+class ExprComparisonCondition : public WhereClause {
+private:
+    std::shared_ptr<Expr> left;
+    std::string op;
+    std::shared_ptr<Expr> right;
+    ComparisonCondition::OpType opType = ComparisonCondition::OpType::UNKNOWN;
+
+    std::regex regexObj;
+    bool regexValid = false;
+
+    bool compareCells(const Cell& lhs, const Cell& rhs) const;
+
+public:
+    ExprComparisonCondition(std::shared_ptr<Expr> lhs, std::string oper, std::shared_ptr<Expr> rhs = nullptr);
+
+    void prepare(const Table& table) const override;
+    bool evaluate(const Table& table, const std::vector<Cell>& row) const override;
+    bool evaluate(const Table& table, size_t rowIndex) const override;
+    bool evaluateGroup(const Table& table, const std::vector<size_t>& groupRows) const override;
+    void print() const override;
+};
+
+/**
+ * @class ExprBetweenCondition
+ * @brief Expression-based BETWEEN / NOT BETWEEN condition.
+ */
+class ExprBetweenCondition : public WhereClause {
+private:
+    std::shared_ptr<Expr> target;
+    std::shared_ptr<Expr> low;
+    std::shared_ptr<Expr> high;
+    bool negated = false;
+
+    bool evalCells(const Cell& v, const Cell& lo, const Cell& hi) const;
+
+public:
+    ExprBetweenCondition(std::shared_ptr<Expr> expr, std::shared_ptr<Expr> minExpr,
+                         std::shared_ptr<Expr> maxExpr, bool isNegated = false)
+        : target(std::move(expr)), low(std::move(minExpr)), high(std::move(maxExpr)), negated(isNegated) {}
+
+    void prepare(const Table& table) const override;
+    bool evaluate(const Table& table, const std::vector<Cell>& row) const override;
+    bool evaluate(const Table& table, size_t rowIndex) const override;
+    bool evaluateGroup(const Table& table, const std::vector<size_t>& groupRows) const override;
+    void print() const override;
+};
+
+/**
+ * @class ExprInCondition
+ * @brief Expression-based IN / NOT IN (expr1, expr2, ...) condition.
+ */
+class ExprInCondition : public WhereClause {
+private:
+    std::shared_ptr<Expr> target;
+    std::vector<std::shared_ptr<Expr>> list;
+    bool negated = false;
+
+public:
+    ExprInCondition(std::shared_ptr<Expr> expr, std::vector<std::shared_ptr<Expr>> items, bool isNegated = false)
+        : target(std::move(expr)), list(std::move(items)), negated(isNegated) {}
+
+    void prepare(const Table& table) const override;
+    bool evaluate(const Table& table, const std::vector<Cell>& row) const override;
+    bool evaluate(const Table& table, size_t rowIndex) const override;
+    bool evaluateGroup(const Table& table, const std::vector<size_t>& groupRows) const override;
+    void print() const override;
+};
+
+/**
+ * @class SubqueryInCondition
+ * @brief Handles expr [NOT] IN (SELECT ...) subqueries with hashed lookup cache.
+ */
+class SubqueryInCondition : public WhereClause {
+private:
+    std::shared_ptr<Expr> target;
+    std::shared_ptr<SelectStmt> subquery;
+    bool negated = false;
+
+    mutable std::unordered_set<Cell> cachedSet;
+    mutable bool hasNullInResult = false;
+    mutable bool evaluated = false;
+
+    void evaluateSubqueryOnce() const;
+    bool checkCell(const Cell& v) const;
+
+public:
+    SubqueryInCondition(std::shared_ptr<Expr> expr, std::shared_ptr<SelectStmt> sub, bool isNegated = false)
+        : target(std::move(expr)), subquery(std::move(sub)), negated(isNegated) {}
+
+    void prepare(const Table& table) const override;
+    bool evaluate(const Table& table, const std::vector<Cell>& row) const override;
+    bool evaluate(const Table& table, size_t rowIndex) const override;
+    bool evaluateGroup(const Table& table, const std::vector<size_t>& groupRows) const override;
+    void print() const override;
 };

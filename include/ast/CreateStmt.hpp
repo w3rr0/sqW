@@ -1,12 +1,13 @@
 /**
-* @file CreateStmt.hpp
- * @brief Implementation of the CREATE TABLE statement execution logic.
+ * @file CreateStmt.hpp
+ * @brief Implementation of the CREATE TABLE statement (and CREATE TABLE ... AS SELECT).
  */
-#pragma
+#pragma once
 #include "Statement.hpp"
 #include "ColumnDef.hpp"
+#include "SelectStmt.hpp"
+#include <memory>
 #include <vector>
-#pragma once
 
 /**
  * @class CreateStmt
@@ -16,26 +17,23 @@ class CreateStmt : public Statement {
 private:
     std::string tableName;
     std::vector<ColumnDef> columns;
+    std::unique_ptr<SelectStmt> asSelect;
+
 public:
     /**
-     * @brief Constructs a new CreateStmt object.
-     * @param name The name of the table to create.
-     * @param cols Vector of column names to select.
+     * @brief Constructs a new CreateStmt object with explicit column definitions.
      */
-    CreateStmt(std::string name, std::vector<ColumnDef> cols) {
-        this->tableName = std::move(name);
-        this->columns = std::move(cols);
-    }
+    CreateStmt(std::string name, std::vector<ColumnDef> cols)
+        : tableName(std::move(name)), columns(std::move(cols)), asSelect(nullptr) {}
 
     /**
-     * @brief Executes the CREATE TABLE statement logic.
-     * * The execution process follows:
-     * 1. adding new table in the database engine.
-     * 2. Mapping user types ('INT', 'VARCHAR', ...) to storage types.
-     * 3. Adding columns to the table structure.
-     * 4. Handling potential errors and logging them or successfully created table.
+     * @brief Constructs a CREATE TABLE ... AS SELECT (CTAS) statement.
      */
+    CreateStmt(std::string name, std::unique_ptr<SelectStmt> selectQuery)
+        : tableName(std::move(name)), asSelect(std::move(selectQuery)) {}
+
     void execute() override;
     const std::string& getTableName() const { return tableName; }
     const std::vector<ColumnDef>& getColumns() const { return columns; }
+    const SelectStmt* getAsSelect() const { return asSelect.get(); }
 };
