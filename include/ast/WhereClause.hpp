@@ -277,6 +277,10 @@ public:
     bool evaluate(const Table& table, size_t rowIndex) const override;
     bool evaluateGroup(const Table& table, const std::vector<size_t>& groupRows) const override;
     void print() const override;
+
+    const std::shared_ptr<Expr>& getLeft() const { return left; }
+    const std::shared_ptr<Expr>& getRight() const { return right; }
+    const std::string& getOp() const { return op; }
 };
 
 /**

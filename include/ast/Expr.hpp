@@ -18,6 +18,23 @@ class SelectStmt;
 Cell coerceCellToType(const Cell& cell, Cell::Type targetType);
 
 /**
+ * @brief Resolves a column name (qualified like "u.id" or unqualified like "name") against a Table.
+ * Throws std::invalid_argument on missing or ambiguous column names.
+ */
+size_t resolveColumnIndex(const Table& table, const std::string& colName);
+
+/**
+ * @brief RAII guard setting an active single-table alias (e.g. FROM users u without JOIN) during prepare().
+ */
+class SingleTableAliasScope {
+private:
+    std::string prevAlias;
+public:
+    explicit SingleTableAliasScope(const std::string& alias);
+    ~SingleTableAliasScope();
+};
+
+/**
  * @class Expr
  * @brief Abstract base class for SQL expressions evaluated in row or group context.
  */

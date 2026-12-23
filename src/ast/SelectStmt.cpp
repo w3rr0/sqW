@@ -4,6 +4,7 @@
 #include <set>
 #include <sstream>
 #include <unordered_map>
+#include <unordered_set>
 #include "storage/Database.hpp"
 
 extern Database db;
@@ -33,14 +34,6 @@ struct ExpandedSelectItem {
     std::string header;
     std::string alias;
 };
-
-size_t getColIdx(const Table& table, const std::string& colName) {
-    const auto& cols = table.getColumns();
-    for (size_t i = 0; i < cols.size(); ++i) {
-        if (cols[i].getName() == colName) return i;
-    }
-    throw std::invalid_argument("Column not found: " + colName);
-}
 
 std::string cellToString(const Cell& cell) {
     switch (cell.getType()) {
@@ -84,10 +77,286 @@ std::string legacyAggLabel(SelectStmt::Aggregate agg) {
     }
 }
 
+// Helper: build an initial prefixed in-memory Table from the base FROM table (skipping soft-deleted rows)
+Table buildPrefixedBaseTable(const Table& src, const std::string& prefix) {
+    Table out("__joined__");
+    const auto& srcCols = src.getColumns();
+    for (const auto& col : srcCols) {
+        out.addColumn(prefix + "." + col.getName(), col.getType());
+    }
+    const size_t total = src.getRowCount();
+    const size_t colCount = srcCols.size();
+    std::vector<Cell> row;
+    row.reserve(colCount);
+    for (size_t i = 0; i < total; ++i) {
+        if (src.isDeleted(i)) continue;
+        row.clear();
+        for (size_t c = 0; c < colCount; ++c) {
+            row.push_back(srcCols[c].get(i));
+        }
+        out.insertRow(row);
+    }
+    return out;
+}
+
+// Helper: try resolving a column name exclusively in leftTable OR rightTable for Hash Join detection
+bool resolveJoinKeySide(const Table& leftTable,
+                        const Table& rightTable,
+                        const std::string& rightPrefix,
+                        const std::string& colName,
+                        bool& outIsLeft,
+                        size_t& outIdx) {
+    bool foundLeft = false;
+    size_t leftIdx = size_t(-1);
+    try {
+        leftIdx = resolveColumnIndex(leftTable, colName);
+        foundLeft = true;
+    } catch (const std::invalid_argument& e) {
+        if (std::string(e.what()).find("Ambiguous") != std::string::npos) {
+            throw;
+        }
+    }
+
+    bool foundRight = false;
+    size_t rightIdx = size_t(-1);
+    const auto& rCols = rightTable.getColumns();
+    size_t dotPos = colName.find('.');
+    if (dotPos != std::string::npos) {
+        std::string pref = colName.substr(0, dotPos);
+        std::string bare = colName.substr(dotPos + 1);
+        if (pref == rightPrefix) {
+            for (size_t i = 0; i < rCols.size(); ++i) {
+                if (rCols[i].getName() == bare) {
+                    rightIdx = i;
+                    foundRight = true;
+                    break;
+                }
+            }
+        }
+    } else {
+        for (size_t i = 0; i < rCols.size(); ++i) {
+            if (rCols[i].getName() == colName) {
+                rightIdx = i;
+                foundRight = true;
+                break;
+            }
+        }
+    }
+
+    if (foundLeft && foundRight) {
+        throw std::invalid_argument("Ambiguous column name in ON clause: " + colName);
+    }
+    if (foundLeft) {
+        outIsLeft = true;
+        outIdx = leftIdx;
+        return true;
+    }
+    if (foundRight) {
+        outIsLeft = false;
+        outIdx = rightIdx;
+        return true;
+    }
+    return false;
+}
+
+// Execute a single JOIN step (Hash Join for equi-joins using std::hash<Cell>, Nested Loop Join for general ON / CROSS)
+Table executeSingleJoin(const Table& leftTable,
+                        const Table& rightTable,
+                        const std::string& rightPrefix,
+                        const SelectStmt::JoinClause& join) {
+    Table outTable("__joined__");
+    const auto& lCols = leftTable.getColumns();
+    const auto& rCols = rightTable.getColumns();
+
+    for (const auto& col : lCols) {
+        outTable.addColumn(col.getName(), col.getType());
+    }
+    for (const auto& col : rCols) {
+        outTable.addColumn(rightPrefix + "." + col.getName(), col.getType());
+    }
+
+    const size_t lColCount = lCols.size();
+    const size_t rColCount = rCols.size();
+    const size_t totalCols = lColCount + rColCount;
+
+    // Gather active (non-deleted) row indices
+    std::vector<size_t> leftActive;
+    leftActive.reserve(leftTable.getRowCount());
+    for (size_t i = 0; i < leftTable.getRowCount(); ++i) {
+        if (!leftTable.isDeleted(i)) leftActive.push_back(i);
+    }
+
+    std::vector<size_t> rightActive;
+    rightActive.reserve(rightTable.getRowCount());
+    for (size_t j = 0; j < rightTable.getRowCount(); ++j) {
+        if (!rightTable.isDeleted(j)) rightActive.push_back(j);
+    }
+
+    auto emitCombinedRow = [&](size_t lIdx, bool lValid, size_t rIdx, bool rValid) {
+        std::vector<Cell> row;
+        row.reserve(totalCols);
+        if (lValid) {
+            for (size_t c = 0; c < lColCount; ++c) row.push_back(lCols[c].get(lIdx));
+        } else {
+            for (size_t c = 0; c < lColCount; ++c) row.emplace_back();
+        }
+        if (rValid) {
+            for (size_t c = 0; c < rColCount; ++c) row.push_back(rCols[c].get(rIdx));
+        } else {
+            for (size_t c = 0; c < rColCount; ++c) row.emplace_back();
+        }
+        outTable.insertRow(row);
+    };
+
+    const bool keepUnmatchedLeft  = (join.type == SelectStmt::JoinType::LEFT  || join.type == SelectStmt::JoinType::FULL);
+    const bool keepUnmatchedRight = (join.type == SelectStmt::JoinType::RIGHT || join.type == SelectStmt::JoinType::FULL);
+
+    // Check if eligible for O(N + M) Hash Join (equi-join: leftCol = rightCol)
+    bool useHashJoin = false;
+    size_t hashLeftIdx = 0;
+    size_t hashRightIdx = 0;
+
+    if (join.type != SelectStmt::JoinType::CROSS && join.onCondition) {
+        if (auto* eqCond = dynamic_cast<const ExprComparisonCondition*>(join.onCondition.get())) {
+            if (eqCond->getOp() == "=") {
+                auto* c1 = dynamic_cast<const ColumnExpr*>(eqCond->getLeft().get());
+                auto* c2 = dynamic_cast<const ColumnExpr*>(eqCond->getRight().get());
+                if (c1 && c2) {
+                    bool side1Left = false, side2Left = false;
+                    size_t idx1 = 0, idx2 = 0;
+                    if (resolveJoinKeySide(leftTable, rightTable, rightPrefix, c1->getColumnName(), side1Left, idx1) &&
+                        resolveJoinKeySide(leftTable, rightTable, rightPrefix, c2->getColumnName(), side2Left, idx2) &&
+                        side1Left != side2Left) {
+                        useHashJoin = true;
+                        hashLeftIdx  = side1Left ? idx1 : idx2;
+                        hashRightIdx = side1Left ? idx2 : idx1;
+                    }
+                }
+            }
+        }
+    }
+
+    if (useHashJoin) {
+        // Fast path: Hash Join using std::hash<Cell>
+        std::unordered_map<Cell, std::vector<size_t>> hashTable;
+        hashTable.reserve(rightActive.size());
+
+        const Column& rightKeyCol = rCols[hashRightIdx];
+        for (size_t rPos = 0; rPos < rightActive.size(); ++rPos) {
+            size_t rIdx = rightActive[rPos];
+            if (rightKeyCol.isNull(rIdx)) continue; // In SQL, NULL != NULL in ON clause
+            hashTable[rightKeyCol.get(rIdx)].push_back(rPos);
+        }
+
+        std::vector<bool> rightMatched(rightActive.size(), false);
+        const Column& leftKeyCol = lCols[hashLeftIdx];
+
+        for (size_t lIdx : leftActive) {
+            bool matchedAny = false;
+            if (!leftKeyCol.isNull(lIdx)) {
+                Cell key = leftKeyCol.get(lIdx);
+                auto it = hashTable.find(key);
+                if (it != hashTable.end()) {
+                    for (size_t rPos : it->second) {
+                        emitCombinedRow(lIdx, true, rightActive[rPos], true);
+                        rightMatched[rPos] = true;
+                        matchedAny = true;
+                    }
+                }
+            }
+            if (!matchedAny && keepUnmatchedLeft) {
+                emitCombinedRow(lIdx, true, 0, false);
+            }
+        }
+
+        if (keepUnmatchedRight) {
+            for (size_t rPos = 0; rPos < rightActive.size(); ++rPos) {
+                if (!rightMatched[rPos]) {
+                    emitCombinedRow(0, false, rightActive[rPos], true);
+                }
+            }
+        }
+        return outTable;
+    }
+
+    // General path: Nested Loop Join (CROSS JOIN or complex/non-equi ON conditions)
+    if (join.type != SelectStmt::JoinType::CROSS && join.onCondition) {
+        join.onCondition->prepare(outTable);
+    }
+
+    std::vector<bool> rightMatched(rightActive.size(), false);
+    std::vector<Cell> candidateRow(totalCols);
+
+    for (size_t lIdx : leftActive) {
+        for (size_t c = 0; c < lColCount; ++c) {
+            candidateRow[c] = lCols[c].get(lIdx);
+        }
+
+        bool matchedAny = false;
+        for (size_t rPos = 0; rPos < rightActive.size(); ++rPos) {
+            size_t rIdx = rightActive[rPos];
+            for (size_t c = 0; c < rColCount; ++c) {
+                candidateRow[lColCount + c] = rCols[c].get(rIdx);
+            }
+
+            bool isMatch = (join.type == SelectStmt::JoinType::CROSS) ||
+                           (!join.onCondition) ||
+                           join.onCondition->evaluate(outTable, candidateRow);
+            if (isMatch) {
+                outTable.insertRow(candidateRow);
+                rightMatched[rPos] = true;
+                matchedAny = true;
+            }
+        }
+
+        if (!matchedAny && keepUnmatchedLeft) {
+            emitCombinedRow(lIdx, true, 0, false);
+        }
+    }
+
+    if (keepUnmatchedRight) {
+        for (size_t rPos = 0; rPos < rightActive.size(); ++rPos) {
+            if (!rightMatched[rPos]) {
+                emitCombinedRow(0, false, rightActive[rPos], true);
+            }
+        }
+    }
+
+    return outTable;
+}
+
 } // namespace
 
 SelectStmt::QueryResult SelectStmt::evaluateResult() const {
-    const Table& table = db.getTable(tableName);
+    const Table& baseTable = db.getTable(tableName);
+
+    // If the query has JOINs, materialize the joined in-memory Table first
+    std::unique_ptr<Table> joinedTableHolder;
+    const Table* activeTablePtr = &baseTable;
+
+    if (!joins.empty()) {
+        std::string basePrefix = tableAlias.empty() ? tableName : tableAlias;
+        std::unordered_set<std::string> usedPrefixes;
+        usedPrefixes.insert(basePrefix);
+
+        Table current = buildPrefixedBaseTable(baseTable, basePrefix);
+        for (const auto& j : joins) {
+            const Table& rightTable = db.getTable(j.tableName);
+            std::string rightPrefix = j.alias.empty() ? j.tableName : j.alias;
+            if (!usedPrefixes.insert(rightPrefix).second) {
+                throw std::invalid_argument(
+                    "Duplicate table or alias '" + rightPrefix + "' in JOIN (use a unique alias)");
+            }
+            current = executeSingleJoin(current, rightTable, rightPrefix, j);
+        }
+        joinedTableHolder = std::make_unique<Table>(std::move(current));
+        activeTablePtr = joinedTableHolder.get();
+    }
+
+    // Enable alias resolution for single-table queries like SELECT u.name FROM users u
+    SingleTableAliasScope aliasScope(joins.empty() ? tableAlias : "");
+
+    const Table& table = *activeTablePtr;
     const auto& allTableCols = table.getColumns();
     const size_t totalRows = table.getRowCount();
 
@@ -96,9 +365,32 @@ SelectStmt::QueryResult SelectStmt::evaluateResult() const {
     if (!selectItems.empty()) {
         for (const auto& item : selectItems) {
             if (item.isStar) {
-                for (const auto& col : allTableCols) {
-                    auto colExpr = std::make_shared<ColumnExpr>(col.getName());
-                    expanded.push_back({colExpr, col.getName(), ""});
+                if (item.starPrefix.empty()) {
+                    for (const auto& col : allTableCols) {
+                        auto colExpr = std::make_shared<ColumnExpr>(col.getName());
+                        expanded.push_back({colExpr, col.getName(), ""});
+                    }
+                } else {
+                    std::string wantedPrefix = item.starPrefix + ".";
+                    size_t added = 0;
+                    if (!joins.empty()) {
+                        for (const auto& col : allTableCols) {
+                            if (col.getName().rfind(wantedPrefix, 0) == 0) {
+                                auto colExpr = std::make_shared<ColumnExpr>(col.getName());
+                                expanded.push_back({colExpr, col.getName(), ""});
+                                added++;
+                            }
+                        }
+                    } else if (item.starPrefix == tableName || item.starPrefix == tableAlias) {
+                        for (const auto& col : allTableCols) {
+                            auto colExpr = std::make_shared<ColumnExpr>(col.getName());
+                            expanded.push_back({colExpr, col.getName(), ""});
+                            added++;
+                        }
+                    }
+                    if (added == 0) {
+                        throw std::invalid_argument("Unknown table or alias in wildcard: " + item.starPrefix + ".*");
+                    }
                 }
             } else if (item.expr) {
                 std::string hdr = item.alias.empty() ? item.expr->defaultName() : item.alias;
@@ -183,7 +475,6 @@ SelectStmt::QueryResult SelectStmt::evaluateResult() const {
             ob.expr->prepare(table);
             return ob.expr;
         }
-        // Check aliases and explicit headers first
         for (const auto& item : expanded) {
             if (!item.alias.empty() && item.alias == ob.column) {
                 return item.expr;
@@ -203,13 +494,12 @@ SelectStmt::QueryResult SelectStmt::evaluateResult() const {
         // 3A. GROUP BY & HAVING execution
         std::vector<std::vector<size_t>> groups;
         if (groupByColumns.empty()) {
-            // Whole-table aggregation always yields 1 group (even if matchedIndices is empty)
             groups.push_back(std::move(matchedIndices));
         } else {
             std::vector<size_t> groupColIndices;
             groupColIndices.reserve(groupByColumns.size());
             for (const auto& gCol : groupByColumns) {
-                groupColIndices.push_back(getColIdx(table, gCol));
+                groupColIndices.push_back(resolveColumnIndex(table, gCol));
             }
 
             std::unordered_map<std::vector<Cell>, size_t, CellVectorHash> groupMap;
@@ -301,7 +591,7 @@ SelectStmt::QueryResult SelectStmt::evaluateResult() const {
 
         result.rows = std::move(finalRows);
     } else {
-        // 3B. Standard row-level SELECT (with expressions, aliases, ORDER BY, DISTINCT, LIMIT/OFFSET)
+        // 3B. Standard row-level SELECT
         if (!orderByList.empty() && matchedIndices.size() > 1) {
             std::vector<std::shared_ptr<Expr>> orderExprs;
             orderExprs.reserve(orderByList.size());
@@ -309,7 +599,6 @@ SelectStmt::QueryResult SelectStmt::evaluateResult() const {
                 orderExprs.push_back(resolveOrderExpr(ob));
             }
 
-            // Precompute sort keys once per matched row to avoid O(N log N) expression re-evaluation
             std::vector<size_t> orderPos(matchedIndices.size());
             std::vector<std::vector<Cell>> sortKeys(matchedIndices.size());
             for (size_t i = 0; i < matchedIndices.size(); ++i) {
@@ -392,7 +681,7 @@ SelectStmt::QueryResult SelectStmt::evaluateResult() const {
         result.rows = std::move(finalRows);
     }
 
-    // Refine column types from materialized cells (handles INT->DOUBLE promotion & NULL_TYPE fallback)
+    // Refine column types from materialized cells
     for (const auto& row : result.rows) {
         for (size_t c = 0; c < row.size() && c < result.columnTypes.size(); ++c) {
             Cell::Type cellType = row[c].getType();
@@ -407,6 +696,11 @@ SelectStmt::QueryResult SelectStmt::evaluateResult() const {
     }
 
     return result;
+}
+
+ResultSet SelectStmt::executeToResultSet() const {
+    QueryResult res = evaluateResult();
+    return ResultSet(std::move(res.headers), std::move(res.rows));
 }
 
 void SelectStmt::execute() {
