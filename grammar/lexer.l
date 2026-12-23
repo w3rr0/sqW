@@ -46,6 +46,14 @@ int yylex();
 "GROUP"     { return GROUP; }
 "HAVING"    { return HAVING; }
 "AS"        { return AS; }
+"JOIN"      { return JOIN; }
+"INNER"     { return INNER; }
+"LEFT"      { return LEFT; }
+"RIGHT"     { return RIGHT; }
+"FULL"      { return FULL; }
+"OUTER"     { return OUTER; }
+"CROSS"     { return CROSS; }
+"ON"        { return ON; }
 
     /* === DML / DDL KEYWORDS === */
 "CREATE"    { return CREATE; }
@@ -123,6 +131,7 @@ int yylex();
 ")"         { return RPAREN; }
 ","         { return COMMA; }
 ";"         { return SEMICOLON; }
+"."         { return DOT; }
 
     /* === ADDITIONAL KEYWORDS === */
 "SHOW"      { return SHOW; }

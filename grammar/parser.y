@@ -70,16 +70,19 @@ extern int yylineno;
     SelectStmt::OrderByItem* order_item;
     std::vector<SelectStmt::OrderByItem>* order_list;
     std::vector<UpdateStmt::ExprAssignment>* expr_assign_list;
+    SelectStmt::TableRef* table_ref;
+    SelectStmt::JoinClause* join_clause;
+    std::vector<SelectStmt::JoinClause>* join_list;
 }
 
 /* Keywords & operators */
-%token SELECT FROM WHERE GROUP HAVING AS CREATE TABLE INSERT INTO VALUES UPDATE DELETE SET DROP COLUMN ALTER ADD SHOW TABLES
+%token SELECT FROM WHERE GROUP HAVING AS JOIN INNER LEFT RIGHT FULL OUTER CROSS ON CREATE TABLE INSERT INTO VALUES UPDATE DELETE SET DROP COLUMN ALTER ADD SHOW TABLES
 %token TYPE_INT TYPE_STRING TYPE_BOOL TYPE_DOUBLE TYPE_FLOAT TYPE_NULL TYPE_NUMERIC
 %token IN LIKE BETWEEN AND OR IS NOT
 %token DISTINCT COUNT SUM AVG MIN MAX
 %token UPPER LOWER LENGTH ABS ROUND
 %token ORDER BY ASC DESC LIMIT OFFSET
-%token LPAREN RPAREN COMMA SEMICOLON
+%token LPAREN RPAREN COMMA SEMICOLON DOT
 %token PLUS MINUS STAR SLASH EQ GT GE LE LT NEQ
 
 /* Tokens with values */
@@ -94,16 +97,19 @@ extern int yylineno;
 %type <expr_list> expr_list
 %type <select_item> select_item
 %type <select_list> select_list
-%type <strings> id_list value_list opt_group_by
+%type <strings> id_list col_ref_list value_list opt_group_by
 %type <col_defs> column_defs
 %type <col_def> column_def
-%type <str> data_type value opt_alias opt_column
+%type <str> data_type value opt_alias opt_column col_ref
 %type <order_item> order_by_item
 %type <order_list> order_by_list opt_order_by
 %type <boolean> opt_distinct opt_asc_desc
 %type <multi_strings> values_lists
 %type <num> optional_limit optional_offset
 %type <expr_assign_list> assignment_list
+%type <table_ref> table_ref
+%type <join_clause> join_clause
+%type <join_list> opt_joins join_list
 
 /* Operator precedence (lowest to highest) */
 %left OR
@@ -135,26 +141,97 @@ instruction:
     | SHOW TABLES       { $$ = nullptr; }
     ;
 
-/** @brief SELECT statement supporting expressions, aliases, GROUP BY, HAVING, ORDER BY, LIMIT, OFFSET */
+/** @brief SELECT statement supporting JOINs, aliases, expressions, GROUP BY, HAVING, ORDER BY, LIMIT, OFFSET */
 select_stmt:
-    SELECT opt_distinct select_list FROM ID where_clause opt_group_by opt_having opt_order_by optional_limit optional_offset {
-        auto* sel = SelectStmt::fromItems($5, *$3, $2);
-
-        if ($6) sel->setWhere(std::unique_ptr<WhereClause>($6));
-        if ($7) {
-            sel->setGroupBy(*$7);
-            delete $7;
+    SELECT opt_distinct select_list FROM table_ref opt_joins where_clause opt_group_by opt_having opt_order_by optional_limit optional_offset {
+        auto* sel = SelectStmt::fromItems($5->name, *$3, $2);
+        if (!$5->alias.empty()) {
+            sel->setTableAlias($5->alias);
         }
-        if ($8) sel->setHaving(std::unique_ptr<WhereClause>($8));
-        if ($9) {
-            sel->setOrderList(*$9);
-            delete $9;
+        if ($6) {
+            sel->setJoins(std::move(*$6));
+            delete $6;
         }
-        sel->limit = $10;
-        sel->offset = $11;
+        if ($7) sel->setWhere(std::unique_ptr<WhereClause>($7));
+        if ($8) {
+            sel->setGroupBy(*$8);
+            delete $8;
+        }
+        if ($9) sel->setHaving(std::unique_ptr<WhereClause>($9));
+        if ($10) {
+            sel->setOrderList(*$10);
+            delete $10;
+        }
+        sel->limit = $11;
+        sel->offset = $12;
 
         $$ = sel;
-        free($5);
+        delete $5;
+        delete $3;
+    }
+    ;
+
+table_ref:
+    ID {
+        $$ = new SelectStmt::TableRef{$1, ""};
+        free($1);
+    }
+    | ID ID {
+        $$ = new SelectStmt::TableRef{$1, $2};
+        free($1); free($2);
+    }
+    | ID AS ID {
+        $$ = new SelectStmt::TableRef{$1, $3};
+        free($1); free($3);
+    }
+    ;
+
+opt_joins:
+    /* empty */ { $$ = nullptr; }
+    | join_list { $$ = $1; }
+    ;
+
+join_list:
+    join_clause {
+        $$ = new std::vector<SelectStmt::JoinClause>();
+        $$->push_back(std::move(*$1));
+        delete $1;
+    }
+    | join_list join_clause {
+        $1->push_back(std::move(*$2));
+        delete $2;
+        $$ = $1;
+    }
+    ;
+
+opt_outer:
+    /* empty */
+    | OUTER
+    ;
+
+join_clause:
+    JOIN table_ref ON condition {
+        $$ = new SelectStmt::JoinClause{SelectStmt::JoinType::INNER, $2->name, $2->alias, std::shared_ptr<WhereClause>($4)};
+        delete $2;
+    }
+    | INNER JOIN table_ref ON condition {
+        $$ = new SelectStmt::JoinClause{SelectStmt::JoinType::INNER, $3->name, $3->alias, std::shared_ptr<WhereClause>($5)};
+        delete $3;
+    }
+    | LEFT opt_outer JOIN table_ref ON condition {
+        $$ = new SelectStmt::JoinClause{SelectStmt::JoinType::LEFT, $4->name, $4->alias, std::shared_ptr<WhereClause>($6)};
+        delete $4;
+    }
+    | RIGHT opt_outer JOIN table_ref ON condition {
+        $$ = new SelectStmt::JoinClause{SelectStmt::JoinType::RIGHT, $4->name, $4->alias, std::shared_ptr<WhereClause>($6)};
+        delete $4;
+    }
+    | FULL opt_outer JOIN table_ref ON condition {
+        $$ = new SelectStmt::JoinClause{SelectStmt::JoinType::FULL, $4->name, $4->alias, std::shared_ptr<WhereClause>($6)};
+        delete $4;
+    }
+    | CROSS JOIN table_ref {
+        $$ = new SelectStmt::JoinClause{SelectStmt::JoinType::CROSS, $3->name, $3->alias, nullptr};
         delete $3;
     }
     ;
@@ -174,12 +251,16 @@ select_list:
 
 select_item:
     STAR {
-        $$ = new SelectStmt::SelectItem{nullptr, "", true};
+        $$ = new SelectStmt::SelectItem{nullptr, "", true, ""};
+    }
+    | ID DOT STAR {
+        $$ = new SelectStmt::SelectItem{nullptr, "", true, $1};
+        free($1);
     }
     | expr opt_alias {
         std::string aliasStr = $2 ? std::string($2) : "";
         if ($2) free($2);
-        $$ = new SelectStmt::SelectItem{std::shared_ptr<Expr>($1), std::move(aliasStr), false};
+        $$ = new SelectStmt::SelectItem{std::shared_ptr<Expr>($1), std::move(aliasStr), false, ""};
     }
     ;
 
@@ -199,8 +280,22 @@ where_clause:
     ;
 
 opt_group_by:
-    /* blank */        { $$ = nullptr; }
-    | GROUP BY id_list { $$ = $3; }
+    /* blank */             { $$ = nullptr; }
+    | GROUP BY col_ref_list { $$ = $3; }
+    ;
+
+col_ref:
+    ID { $$ = $1; }
+    | ID DOT ID {
+        std::string qualified = std::string($1) + "." + std::string($3);
+        free($1); free($3);
+        $$ = strdup(qualified.c_str());
+    }
+    ;
+
+col_ref_list:
+    col_ref { $$ = new std::vector<std::string>(); $$->push_back($1); free($1); }
+    | col_ref_list COMMA col_ref { $1->push_back($3); $$ = $1; free($3); }
     ;
 
 opt_having:
@@ -225,7 +320,7 @@ expr:
     | TYPE_NULL {
         $$ = new LiteralExpr(Cell(), "NULL");
     }
-    | ID {
+    | col_ref {
         $$ = new ColumnExpr($1);
         free($1);
     }

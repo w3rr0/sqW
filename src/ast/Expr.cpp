@@ -7,6 +7,59 @@
 #include <sstream>
 #include <stdexcept>
 
+namespace {
+    thread_local std::string s_activeSingleTableAlias;
+} // namespace
+
+SingleTableAliasScope::SingleTableAliasScope(const std::string& alias)
+    : prevAlias(s_activeSingleTableAlias) {
+    s_activeSingleTableAlias = alias;
+}
+
+SingleTableAliasScope::~SingleTableAliasScope() {
+    s_activeSingleTableAlias = prevAlias;
+}
+
+size_t resolveColumnIndex(const Table& table, const std::string& colName) {
+    const auto& cols = table.getColumns();
+
+    // Exact match (handles normal "col" and joined "alias.col")
+    for (size_t i = 0; i < cols.size(); ++i) {
+        if (cols[i].getName() == colName) return i;
+    }
+
+    size_t dotPos = colName.find('.');
+    if (dotPos != std::string::npos) {
+        // Qualified name on a single non-joined table (e.g. "users.name" or "u.name")
+        std::string prefix = colName.substr(0, dotPos);
+        std::string bare = colName.substr(dotPos + 1);
+        if (prefix == table.getName() || (!s_activeSingleTableAlias.empty() && prefix == s_activeSingleTableAlias)) {
+            for (size_t i = 0; i < cols.size(); ++i) {
+                if (cols[i].getName() == bare) return i;
+            }
+        }
+        throw std::invalid_argument("Column not found: " + colName);
+    }
+
+    // Unqualified name on a joined table: match suffix ".colName"
+    std::string suffix = "." + colName;
+    size_t matchIdx = size_t(-1);
+    size_t matchCount = 0;
+    for (size_t i = 0; i < cols.size(); ++i) {
+        const std::string& cname = cols[i].getName();
+        if (cname.size() > suffix.size() &&
+            cname.compare(cname.size() - suffix.size(), suffix.size(), suffix) == 0) {
+            matchIdx = i;
+            matchCount++;
+        }
+    }
+    if (matchCount == 1) return matchIdx;
+    if (matchCount > 1) {
+        throw std::invalid_argument("Ambiguous column name: " + colName);
+    }
+    throw std::invalid_argument("Column not found: " + colName);
+}
+
 static double toDoubleValue(const Cell& c) {
     if (c.getType() == Cell::INT) return static_cast<double>(c.as<int>());
     if (c.getType() == Cell::DOUBLE) return c.as<double>();
@@ -68,12 +121,15 @@ void ColumnExpr::prepare(const Table& table) const {
     cachedColIdx = size_t(-1);
     isBoolLiteral = false;
 
-    const auto& cols = table.getColumns();
-    for (size_t i = 0; i < cols.size(); ++i) {
-        if (cols[i].getName() == colName) {
-            cachedColIdx = i;
-            prepared = true;
-            return;
+    try {
+        cachedColIdx = resolveColumnIndex(table, colName);
+        prepared = true;
+        return;
+    } catch (const std::invalid_argument& e) {
+        // Preserve ambiguous column error rather than falling through
+        std::string msg = e.what();
+        if (msg.find("Ambiguous") != std::string::npos) {
+            throw;
         }
     }
 
